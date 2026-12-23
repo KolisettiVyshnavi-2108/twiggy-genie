@@ -2,13 +2,11 @@ services:
   - type: web
     name: twiggy-genie-api
     runtime: docker
-    dockerfilePath: ./Dockerfile
+    plan: free
     healthCheckPath: /health
     envVars:
-      - key: NODE_ENV
-        value: production
       - key: PORT
-        value: "4000"
+        value: 4000
       - key: DATABASE_URL
         sync: false
       - key: CORS_ORIGIN

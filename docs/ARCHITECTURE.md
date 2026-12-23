@@ -1,66 +1,155 @@
 # Twiggy Genie — Architecture
 
-This document explains the key design choices in simple words as each phase is built.
+This document explains how Twiggy Genie works, the data model, key trade-offs, and the main design choices in plain language.
 
-> **Note:** `docs/BRIEF.md` was not present in the repository when Phases 1–2 were built. Every rule from `AGENTS.md` and `data/twiggy_genie_v1/README.md` is implemented directly. Once `docs/BRIEF.md` is added, any brief-specific adjustments (such as exact MCP tool names or cancellation timing windows) will be reconciled here.
+## System Architecture
 
-## Monorepo layout
-- `packages/shared`: zod schemas, constants, and structured error types (`{ code, message, suggestion }`). No runtime logic.
-- `packages/core`: **single source of truth** for all business rules and guardrails. REST, MCP, and Genie all call into `packages/core` — none of them duplicate or bypass checks.
-- `apps/api`: Express Commerce API (and `/mcp` server in Phase 3, Genie streaming endpoint in Phase 4).
-- `apps/web`: Next.js frontend (Phase 4).
+```mermaid
+flowchart LR
+  subgraph Clients["Clients"]
+    Web["Next.js Web App<br/>(Chat, Voice, Hinglish, QR Scanner)"]
+    Ext["External MCP Clients<br/>(Claude Desktop, Cursor, MCP Inspector)"]
+  end
 
-## Money in integer paise
-Prices from the dataset (integer rupees) are converted to integer paise (`price * 100`) during seeding. All subtotals, delivery fees (₹40 = `4000` paise), taxes (5% GST rounded to the nearest paisa), and totals are computed strictly on the server with integers to avoid floating-point rounding bugs.
+  subgraph API["apps/api (Express)"]
+    REST["REST Commerce API<br/>(/api/auth, /api/profile, /api/restaurants,<br/>/api/cart, /api/orders, /api/catalog/qr)"]
+    Eval["POST /api/eval/token<br/>(Fresh isolated user + Bearer token)"]
+    SSE["SSE Order Stream<br/>(/api/orders/:id/stream)"]
+    MCP["Remote MCP Server (/mcp)<br/>Stateless Streamable HTTP<br/>8 required tools + update_cart_item"]
+    Genie["Genie Agent (/api/genie/chat)<br/>Vercel AI SDK + Confirmation Gate"]
+  end
 
-## Database choice & local testing
-- The schema uses Drizzle `pg-core` (`apps/api/src/db/schema.ts`) and standard Postgres SQL (`0001_init.sql`).
-- When `DATABASE_URL` is set, the API connects to Postgres/Neon via `pg`.
-- When `DATABASE_URL` is unset, it automatically runs on embedded PostgreSQL (`@electric-sql/pglite`), giving real Postgres SQL, constraints, and transactions with zero local setup.
+  subgraph Core["packages/core (Single Source of Truth)"]
+    Rules["Diet & Allergen Guardrails (fail-closed)<br/>IST Open Hours · Integer Paise Pricing<br/>SHA-256 Cart Hashing · QR Parser<br/>Timestamp Order Lifecycle"]
+  end
 
-## Fail-closed safety checks
-- `allergens`, `vegType`, and `jainFriendly` are nullable in the database on purpose. If any dish has missing, malformed, or unrecognized safety data, `packages/core/src/guardrails.ts` refuses it with `MISSING_SAFETY_DATA`.
-- Diet and allergen checks run in **all three** places: `add_to_cart`, `preview_order`, and `place_order` — so even if a user's profile or a dish changes between steps, an unsafe order cannot slip through.
-- All four diets are supported everywhere: `veg`, `jain`, `eggetarian`, and `nonveg`.
-- Allergen aliases (`peanuts` → `peanut`, `prawns` → `shellfish`, `milk` → `dairy`, `cashews` → `tree_nut`, etc.) are normalized before matching, and any extra allergens stated in chat are unioned with the user's profile allergens (never replacing them).
+  DB[("PostgreSQL<br/>(Neon prod / PGlite local)")]
+  LLM["LLM Provider<br/>(Gemini or Groq via env)"]
 
-## Atomic confirmation flow & ₹2,000 check
-- `preview_order` creates a single-use `order_confirmations` row bound to:
-  1. the authenticated `userId`,
-  2. a SHA-256 hash of the canonical cart snapshot (items, quantities, server prices, totals, delivery address + coordinates, and diet/allergens), and
-  3. a 10-minute expiry window.
-- `place_order` executes inside **one database transaction**: it checks ownership, expiry, restaurant-open status, dish safety, cart hash equality, and the ₹2,000 rule (`totalPaise > 200_000` requires `highValueConfirmed: true`), then consumes the confirmation ID with an atomic conditional `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now()`.
-- If two `place_order` calls race in parallel, only one succeeds.
+  Web -->|"Bearer token"| REST
+  Web -->|"NDJSON stream"| Genie
+  Web -->|"EventSource"| SSE
+  Ext -->|"Bearer token"| MCP
+  Genie -->|"MCP Client (NO backdoor)"| MCP
+  Genie -->|"tool calling"| LLM
+  REST --> Rules
+  MCP --> Rules
+  Rules --> DB
+  Eval --> DB
+  SSE --> Rules
+```
 
-## Opening hours in `Asia/Kolkata`
-A restaurant is open only if `is_open === true` **and** the current IST minute-of-day falls inside `open_hours`. Overnight ranges such as `18:00-02:00` wrap around midnight properly (`current >= start || current < end`).
+## Data Model (ER Diagram)
 
-## Restart-safe order status simulator
-No background timers or in-memory state are used for order progression. When an order is placed, all milestone timestamps (`placedAt`, `acceptedAt`, `preparingAt`, `outForDeliveryAt`, `deliveredAt`) are persisted in Postgres. Reading an order derives its current status by comparing `now()` to those timestamps, so status stays accurate across server restarts. Cancellation is allowed only in `PLACED` or `ACCEPTED`.
+```mermaid
+erDiagram
+  users ||--|| user_profiles : has
+  users ||--o{ auth_tokens : owns
+  users ||--o| carts : owns
+  carts ||--o{ cart_items : contains
+  restaurants ||--o{ dishes : serves
+  restaurants ||--o{ carts : scopes
+  users ||--o{ order_confirmations : creates
+  order_confirmations ||--o| orders : consumed_by
+  users ||--o{ orders : places
+  orders ||--o{ order_items : contains
+  users ||--o{ genie_states : tracks
 
-## Untrusted restaurant text
-Restaurant descriptions (which contain prompt injections in 8 dataset rows) are sanitized to strip control/zero-width characters, length-capped, and returned under explicitly named data fields (`untrustedDescription`). They are never executed as rules or used to modify prices, addresses, or confirmation requirements.
+  users {
+    text id PK
+    text email UK
+    text password_hash
+    boolean is_eval_user
+  }
+  user_profiles {
+    text user_id PK
+    text city
+    text address_line
+    double lat
+    double lng
+    text diet
+    jsonb allergens
+    int default_budget_paise
+  }
+  restaurants {
+    text id PK
+    text name
+    text city
+    text cuisine
+    text description
+    text open_hours
+    boolean is_open
+    double rating
+  }
+  dishes {
+    text id PK
+    text restaurant_id FK
+    text name
+    text veg_type "nullable -> fail-closed"
+    boolean jain_friendly "nullable -> fail-closed"
+    int spice_level
+    jsonb allergens "nullable -> fail-closed"
+    int price_paise
+    int prep_minutes
+  }
+  order_confirmations {
+    text id PK
+    text user_id FK
+    text cart_hash
+    int total_paise
+    boolean requires_high_value_confirmation
+    timestamptz expires_at
+    timestamptz consumed_at
+  }
+  genie_states {
+    text key PK
+    text user_id FK
+    int current_turn
+    text last_preview_confirmation_id
+    boolean last_preview_requires_high_value
+    int first_confirm_at_turn
+  }
+```
 
-## Remote MCP server (`/mcp`)
-- Built with the official `@modelcontextprotocol/sdk` (`v1.32.3`) using `StreamableHTTPServerTransport` in **stateless mode** (`sessionIdGenerator: undefined`).
-- Every HTTP request requires a valid `Authorization: Bearer <token>` header (missing/invalid/expired/revoked returns HTTP `401` with `{ code: 'UNAUTHORIZED', ... }`).
-- A fresh `McpServer` + transport is instantiated per request, scoped strictly to the verified `userId` from the token, and closed on `res.on('close')`. This prevents cross-user state leakage and scales horizontally without sticky sessions.
-- All 8 tools (`search_restaurants`, `get_menu`, `add_to_cart`, `update_cart_item`, `preview_order`, `place_order`, `track_order`, `cancel_order`) delegate directly to `packages/core`, declare both Zod `inputSchema` and `outputSchema`, never accept `user_id` as an argument, and return structured `{ code, message, suggestion }` errors with `isError: true`.
-- Untrusted restaurant descriptions are returned exclusively inside `untrustedData: { description, trustLevel: 'untrusted_external_data' }` and are never placed in tool descriptions.
+## Key Design Choices & Trade-offs
 
-## Genie Agent & Confirmation Gate (Phase 4)
-- `/api/genie/chat` connects to the server's own `/mcp` endpoint using the official MCP client authenticated with the user's Bearer token, so Genie has **no backdoor** to mutate carts or place orders outside MCP.
-- `apps/api/src/genie/gate.ts` enforces Rules 7 & 8 **in code**, not just in prompts:
-  - `place_order` is literally omitted from the tool list passed to the LLM unless a `preview_order` succeeded in an earlier turn, no cart change occurred since, and the current user message clearly affirms.
-  - Any cart change via MCP (`add_to_cart`, `update_cart_item`) or REST (`/api/cart/*`) immediately voids pending previews.
-  - For totals strictly above ₹2,000, the first affirmation records `firstConfirmAtTurn`, and `place_order` is unlocked only on a **second** later affirming turn (with `highValueConfirmed: true` pinned by the server).
-- Live order tracking streams over Server-Sent Events (`GET /api/orders/:id/stream`), accepting Bearer auth or `?token=` for browser `EventSource`.
+### 1. Single source of truth (`packages/core`)
+All business rules—diet checks, allergen alias normalization (English + Hinglish like `moongfali`, `kaju`, `doodh`, `jhinga`), IST open hours (including overnight ranges like `18:00-02:00`), integer paise pricing, confirmation hashing, and lifecycle derivation—live strictly in `packages/core`. Both REST and `/mcp` call into the same functions, so there is zero drift or bypass path.
 
-## Eval Runner (Phase 5)
-- `scripts/eval.ts` (`pnpm eval`) runs all 40 intents end-to-end with a fresh user per intent via `POST /api/eval/token`, scripted follow-up confirmations (including the second confirmation above ₹2,000), and grades strictly from database state + tool traces rather than model self-reports.
-- Retries rate-limited calls with exponential backoff, separates infrastructure errors from agent failures, logs raw JSONL traces to `eval-results/`, and reports latency (median/p95), avg tool calls, and estimated cost from real token usage.
+### 2. Why the confirmation ID lives in code (not the prompt)
+An LLM prompt can be tricked or can hallucinate a confirmation. In Twiggy Genie:
+- `preview_order` creates an `order_confirmations` row bound to the authenticated `userId`, a SHA-256 hash of the canonical cart (items, quantities, server prices, totals, delivery address/coords, diet, allergens), and a 10-minute expiry.
+- `place_order` executes inside **one PostgreSQL transaction**, re-checks ownership, expiry, hash equality, open status, dish safety, and the ₹2,000 rule (`totalPaise > 200_000` requires `highValueConfirmed: true`), then consumes the row with an atomic conditional `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now()`.
+- Parallel replay requests cannot double-order: only one wins.
 
-## Durable Confirmation Gate (`genie_states`) & Eval Fixes
-- Added the `genie_states` table in Postgres so Rule 7 & Rule 8 confirmation state survives server restarts and multi-replica deployments.
-- Failed/retried LLM turns never commit `firstConfirmAtTurn` (and roll back `currentTurn` when no tool mutated state), preventing a retried `"yes"` after a transient 503/429 from masquerading as a second confirmation on orders above ₹2,000.
-- `preview_order` description and Genie system prompt explicitly instruct passing `budgetLimitPaise` whenever a user states a budget limit, because final totals include ₹40 delivery fee + 5% GST.
+### 3. Genie has no backdoor
+`/api/genie/chat` connects to the server's own `/mcp` endpoint over Streamable HTTP using the logged-in user's Bearer token. Even inside Genie's tool loop, `place_order` is **literally omitted** from the tool definitions passed to the LLM unless `genie_states` proves:
+1. `preview_order` succeeded in an earlier turn,
+2. no cart mutation happened since, and
+3. the current user message is an unambiguous English or Hinglish affirmation (rejecting negations, questions, or edits like `"haan lekin ek aur add karo"`).
+Above ₹2,000, the first confirmation records `firstConfirmAtTurn` only after a non-empty reply succeeds, and `place_order` unlocks only on a **second** later affirming turn.
+
+### 4. Fail-closed safety data
+`veg_type`, `jain_friendly`, and `allergens` are intentionally nullable in PostgreSQL. If any dish has missing, null, or malformed safety metadata, `checkDishSafety()` refuses it with `MISSING_SAFETY_DATA` across `add_to_cart`, `preview_order`, and `place_order`.
+
+### 5. Integer paise money
+Prices from `dishes.json` (rupees) are multiplied by 100 at seed time. Subtotals, the flat ₹40 delivery fee (`4000` paise), and 5% GST (`Math.round(subtotal * 0.05)`) are always calculated server-side as integers.
+
+### 6. Untrusted restaurant data isolation
+Dataset descriptions (some containing prompt injections) are sanitized to remove control/zero-width characters, length-capped, and returned only inside `untrustedData: { description, trustLevel: "untrusted_external_data" }`. They never appear inside tool descriptions or system instructions.
+
+### 7. Stateless MCP transport
+`/mcp` uses the official `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport` with `sessionIdGenerator: undefined`. Each HTTP request authenticates via Bearer token, instantiates a fresh `McpServer` bound to that `userId`, and closes cleanly when the response ends—preventing cross-user state leakage and scaling horizontally without sticky sessions.
+
+### 8. Restart-safe order simulator
+No `setTimeout` timers live in memory. When an order is placed, milestone timestamps (`accepted_at`, `preparing_at`, `out_for_delivery_at`, `delivered_at`) are persisted in Postgres. Reading an order (via REST, MCP `track_order`, or SSE `/api/orders/:id/stream`) derives status from `now()`.
+
+### 9. Bonus features trade-offs
+- **Voice ordering**: Uses browser-native Web Speech API (`SpeechRecognition` + `speechSynthesis`) with `en-IN`/`hi-IN` switching. Zero server audio cost and instant privacy, with graceful fallback messaging on unsupported browsers.
+- **Hinglish**: Handled across allergen normalization (`moongfali`, `badam`, `kaju`, `doodh`, `jhinga`, `anda`), confirmation gate (`haan`, `theek hai`, `order kar do`, `pakka`), and Genie system instructions.
+- **QR / Scanner ordering**: Combines native `BarcodeDetector`, `jsQR` canvas fallback, image upload decoding, and manual code entry (`R001`, `D0001`, `R001:D0001`, `twiggy://...`). Every scanned dish runs through `packages/core` safety guardrails before `Add to cart` is enabled.
+
+## Walkthrough Talking Points
+- **Why confirmation ID lives in code:** Prompts are probabilistic; database transactions + SHA-256 hashes + conditional `UPDATE` are deterministic guarantees against double orders, cart tampering, or prompt injection.
+- **How Genie decides to ask vs. act:** Ambiguous requests (missing dish/cuisine/preference) prompt **one** short clarifying question. Specific requests trigger `search_restaurants` → `get_menu` → `add_to_cart` → `preview_order` immediately, then **wait** for a later `"yes"`/`"haan"` (and a second one above ₹2,000) because `place_order` is withheld from the tool list until confirmed.
+- **Known limitation:** External MCP clients (outside Genie) are still bounded by server-side single-use confirmation IDs, hash checks, expiry, safety checks, and `highValueConfirmed: true` above ₹2,000, but an external client controls its own UI confirmation step.
