@@ -22,29 +22,52 @@ export function createInitialGateState(): GenieGateState {
 const NEGATION_OR_MODIFIER_RE =
   /\b(no|nope|nah|nahi|nhi|mat|na|not|wait|ruko|ruk|hold|stop|cancel|band|never|change|badal|swap|instead|but|lekin|par|magar|except|add|remove|hatao|hatado|delete|reduce|increase|make it|zyada|kam|less|more|spicy|mild|extra|without|bina|different|dusra|doosra)\b/i;
 
-const AFFIRMATIVE_RE =
-  /^(?:(?:haan+|han+|ha|haanji|hanji|yes|yep|yeah|yup|ok|okay|okey|k|sure|done|bilkul|pakka|sahi(?:\s+hai)?|theek(?:\s+hai)?|thik(?:\s+hai)?|chalo|chalega|confirm(?:ed)?|go ahead|proceed|looks? good|sounds? good|perfect|great|awesome|fine|alright)(?:[\s,!.]*(?:ji|hai|bhai|yaar|please|plz|bilkul|pakka|kar\s*do|kardo|order\s*kar\s*do|order\s*kardo|place\s*(?:it|the\s*order)|go\s*ahead|proceed|confirm(?:\s*it)?|now|do\s*it)?)?$|(?:order|place|book|confirm|bhej|laga|kar)\s+(?:it|now|the\s+order|order|that|this|kar\s*do|kardo|do|dijiye|de(?:\s+do)?|bhai|please|plz)(?:\s+(?:please|plz|bhai|now))?$)/i;
+const AFFIRMATIVE_TOKENS = new Set([
+  // English confirmations
+  'yes', 'yep', 'yeah', 'yup', 'ok', 'okay', 'okey', 'k', 'sure', 'done',
+  'confirm', 'confirmed', 'proceed', 'go', 'ahead', 'and', 'place', 'order',
+  'book', 'it', 'this', 'that', 'the', 'my', 'now', 'do', 'looks', 'look',
+  'sounds', 'sound', 'good', 'great', 'perfect', 'awesome', 'fine', 'alright',
+  'please', 'plz', 'pls', 'finalize', 'finalise',
+  // Hinglish confirmations
+  'haan', 'haanji', 'han', 'hanji', 'ha', 'ji', 'theek', 'thik', 'hai',
+  'kar', 'kardo', 'karo', 'de', 'dijiye', 'bhej', 'bhejo', 'laga', 'bilkul',
+  'pakka', 'sahi', 'chalo', 'chalega', 'bhai', 'yaar',
+]);
+
+const CORE_AFFIRMATIVE_WORD_RE =
+  /^(?:haan+|han+|ha|haanji|hanji|yes|yep|yeah|yup|ok|okay|okey|k|sure|done|bilkul|pakka|sahi|theek|thik|chalo|chalega|confirm|confirmed|proceed|finalize|finalise|perfect|great|awesome|fine|alright|kardo|bhej|bhejo|laga)$/i;
+
+const ACTION_PHRASE_RE =
+  /\b(?:place\s+(?:it|the\s+order|my\s+order|order|this|that)|book\s+(?:it|the\s+order|my\s+order|order)|order\s+(?:it|now|kar\s*do|kardo|karo|de(?:\s+do)?|dijiye)|go\s+ahead|looks?\s+good|sounds?\s+good|kar\s*do|karo)\b/i;
 
 /**
  * Checks whether a user reply is a clear, unambiguous affirmation in English or Hinglish.
  * Any question mark, negation, or modification request returns false.
+ * Every token must be part of a clean confirmation vocabulary, and at least one
+ * core affirmative word must be present (rejects bare "please", "bhai", "my order", etc.).
  */
 export function isAffirmativeMessage(raw: string): boolean {
   const cleaned = raw.trim().toLowerCase().replace(/\s+/g, ' ');
-  if (!cleaned || cleaned.length > 80) return false;
+  if (!cleaned || cleaned.length > 100) return false;
   if (cleaned.includes('?')) return false;
   if (NEGATION_OR_MODIFIER_RE.test(cleaned)) return false;
 
-  // Normalize punctuation endings for simple phrase matching
-  const stripped = cleaned.replace(/[.!]+$/g, '').trim();
-  if (!stripped) return false;
+  const words = cleaned
+    .replace(/[.,!;:()'"-]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0 || words.length > 10) return false;
 
-  // Reject bare polite filler with no affirmation
-  if (stripped === 'please' || stripped === 'plz' || stripped === 'bhai' || stripped === 'yaar' || stripped === 'genie') {
-    return false;
-  }
+  const normalizedWords = words.map((w) => w.replace(/^haan+$/, 'haan').replace(/^han+$/, 'han'));
+  if (!normalizedWords.every((w) => AFFIRMATIVE_TOKENS.has(w))) return false;
 
-  return AFFIRMATIVE_RE.test(stripped);
+  const hasCoreWord = normalizedWords.some((w) => CORE_AFFIRMATIVE_WORD_RE.test(w));
+  const hasActionPhrase = ACTION_PHRASE_RE.test(normalizedWords.join(' '));
+  if (!hasCoreWord && !hasActionPhrase) return false;
+
+  return true;
 }
 
 /**

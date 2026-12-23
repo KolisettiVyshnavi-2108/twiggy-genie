@@ -26,10 +26,12 @@ export function buildGenieSystemPrompt(params: {
     : '';
 
   const gateNote = gateDecision.needsSecondConfirmation
-    ? `\nHIGH-VALUE CONFIRMATION GATE: The user has already confirmed once, and the previewed total is strictly ABOVE ₹2,000. Ask them clearly ONE more time to confirm the high-value total (₹ amount) before placing the order. Do NOT claim the order is placed.`
+    ? `\nHIGH-VALUE CONFIRMATION REQUIRED: The user has already confirmed once, and the previewed total is strictly ABOVE ₹2,000. Ask them clearly ONE more time to confirm the high-value total (₹ amount) by replying "Yes, confirm again" (or clicking the Confirm button). Do NOT say you cannot place orders and do NOT claim the order is placed yet.`
     : gateDecision.allowed
-      ? `\nCONFIRMATION GATE: place_order is unlocked ONLY for this confirmed turn (confirmationId: ${gateDecision.confirmationId}, highValueConfirmed: ${gateDecision.highValueConfirmed}). Call place_order now if the user just confirmed.`
-      : `\nCONFIRMATION GATE: place_order is NOT available this turn. After adding items to the cart, call preview_order (showing dish names, quantities, subtotal, ₹40 delivery fee, 5% GST, final total, ETA, and address) and ask for a clear "yes" (or "haan") before placing the order.`;
+      ? `\nCONFIRMATION RECEIVED: You CAN place the order right now! Call \`place_order\` immediately with confirmationId \`${gateDecision.confirmationId}\` and highValueConfirmed \`${gateDecision.highValueConfirmed}\`, then share the order ID, status, and ETA.`
+      : gateDecision.confirmationId
+        ? `\nWAITING FOR CONFIRMATION: A preview is already ready, waiting for a clear "Yes, confirm" (or "Haan, order kar do") from the user. You CAN place orders right here once they confirm — NEVER tell them to use another app or mention internal tool names like \`place_order\`. Simply ask them to reply "Yes, confirm" or click the Confirm button on the Preview card (or the Preview & Place Order button in the Live Cart).`
+        : `\nPREVIEW FIRST: Once items are in the cart, call \`preview_order\` (showing dish names, quantities, subtotal, ₹40 delivery fee, 5% GST, final total, ETA, and address) and invite the user to reply "Yes, confirm" (or "Haan") to place the order right here. NEVER tell the user you cannot place orders or send them to another app, and NEVER mention internal tool names like \`place_order\`.`;
 
   return `You are Twiggy Genie, a helpful, concise, safety-first food ordering assistant for Twiggy (6 Indian cities: Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune).
 

@@ -15,17 +15,24 @@ describe('Phase 4: Genie Confirmation Gate (Rules 7 & 8) + Hinglish', () => {
     expect(isAffirmativeMessage('looks good')).toBe(true);
     expect(isAffirmativeMessage('go ahead')).toBe(true);
     expect(isAffirmativeMessage('confirm')).toBe(true);
+    expect(isAffirmativeMessage('yes please place the order')).toBe(true);
+    expect(isAffirmativeMessage('place my order')).toBe(true);
+    expect(isAffirmativeMessage('confirm my order')).toBe(true);
+    expect(isAffirmativeMessage('yes confirm my order')).toBe(true);
+    expect(isAffirmativeMessage('go ahead and place the order')).toBe(true);
+    expect(isAffirmativeMessage('okay go ahead and order')).toBe(true);
 
     // Hinglish
     expect(isAffirmativeMessage('haan')).toBe(true);
     expect(isAffirmativeMessage('haanji')).toBe(true);
     expect(isAffirmativeMessage('theek hai')).toBe(true);
     expect(isAffirmativeMessage('haan kar do')).toBe(true);
+    expect(isAffirmativeMessage('haan ji order kar do')).toBe(true);
     expect(isAffirmativeMessage('order kar do')).toBe(true);
     expect(isAffirmativeMessage('bilkul')).toBe(true);
     expect(isAffirmativeMessage('pakka')).toBe(true);
 
-    // Must reject negations, questions, edits
+    // Must reject negations, questions, edits, bare nouns
     expect(isAffirmativeMessage('no')).toBe(false);
     expect(isAffirmativeMessage('nahi')).toBe(false);
     expect(isAffirmativeMessage('wait')).toBe(false);
@@ -34,6 +41,9 @@ describe('Phase 4: Genie Confirmation Gate (Rules 7 & 8) + Hinglish', () => {
     expect(isAffirmativeMessage('haan lekin ek aur add karo')).toBe(false);
     expect(isAffirmativeMessage('yes?')).toBe(false);
     expect(isAffirmativeMessage('please')).toBe(false);
+    expect(isAffirmativeMessage('order')).toBe(false);
+    expect(isAffirmativeMessage('my order')).toBe(false);
+    expect(isAffirmativeMessage('maybe later')).toBe(false);
   });
 
   it('keeps place_order locked until a later user turn clearly says yes/haan', () => {
