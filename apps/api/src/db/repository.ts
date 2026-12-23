@@ -1,21 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, gt, inArray, isNull } from 'drizzle-orm';
-import type {
-  AuthTokenRecord,
-  CartItemRecord,
-  CartRecord,
-  CoreRepository,
-  CoreTx,
-  DishRecord,
-  OrderConfirmationRecord,
-  OrderItemRecord,
-  OrderRecord,
-  ProfileRecord,
-  RestaurantRecord,
-  UserRecord,
+import { and, desc, eq, gt, isNull, sql } from 'drizzle-orm';
+import {
+  AppError,
+  type AppRepository,
+  type AuthTokenRecord,
+  type CartItemRecord,
+  type CartRecord,
+  type DishRecord,
+  type GenieGateState,
+  type OrderConfirmationRecord,
+  type OrderItemRecord,
+  type OrderRecord,
+  type PlaceOrderAtomicInput,
+  type RestaurantRecord,
+  type UserProfileRecord,
+  type UserRecord,
 } from '@twiggy/core';
-import type { Diet, DishVegType } from '@twiggy/shared';
-import type { AppDb } from './client.js';
+import type { City, Diet } from '@twiggy/shared';
+import type { DrizzleDb } from './client.js';
 import {
   authTokens,
   cartItems,
@@ -25,38 +27,22 @@ import {
   orderConfirmations,
   orderItems,
   orders,
-  profiles,
   restaurants,
+  userProfiles,
   users,
 } from './schema.js';
 
-function mapProfile(row: typeof profiles.$inferSelect): ProfileRecord {
+function mapProfile(row: typeof userProfiles.$inferSelect): UserProfileRecord {
   return {
     userId: row.userId,
-    city: row.city,
+    city: row.city as City,
     addressLine: row.addressLine,
     lat: row.lat,
     lng: row.lng,
     diet: row.diet as Diet,
-    allergens: row.allergens ?? [],
+    allergens: Array.isArray(row.allergens) ? row.allergens : [],
     defaultBudgetPaise: row.defaultBudgetPaise ?? null,
     updatedAt: row.updatedAt,
-  };
-}
-
-function mapRestaurant(row: typeof restaurants.$inferSelect): RestaurantRecord {
-  return {
-    id: row.id,
-    name: row.name,
-    city: row.city,
-    cuisine: row.cuisine,
-    description: row.description,
-    lat: row.lat,
-    lng: row.lng,
-    rating: row.rating,
-    openHours: row.openHours,
-    isOpen: row.isOpen,
-    priceBand: row.priceBand,
   };
 }
 
@@ -65,10 +51,10 @@ function mapDish(row: typeof dishes.$inferSelect): DishRecord {
     id: row.id,
     restaurantId: row.restaurantId,
     name: row.name,
-    vegType: (row.vegType as DishVegType | null) ?? null,
-    jainFriendly: row.jainFriendly ?? null,
+    vegType: row.vegType,
+    jainFriendly: row.jainFriendly,
     spiceLevel: row.spiceLevel,
-    allergens: row.allergens ?? null,
+    allergens: row.allergens,
     pricePaise: row.pricePaise,
     prepMinutes: row.prepMinutes,
     rating: row.rating,
@@ -79,435 +65,103 @@ function mapConfirmation(row: typeof orderConfirmations.$inferSelect): OrderConf
   return {
     id: row.id,
     userId: row.userId,
-    cartSnapshotHash: row.cartSnapshotHash,
+    restaurantId: row.restaurantId,
+    cartHash: row.cartHash,
+    subtotalPaise: row.subtotalPaise,
+    deliveryFeePaise: row.deliveryFeePaise,
+    taxesPaise: row.taxesPaise,
     totalPaise: row.totalPaise,
-    requiresHighValueConfirm: row.requiresHighValueConfirm,
+    budgetLimitPaise: row.budgetLimitPaise ?? null,
+    requiresHighValueConfirmation: row.requiresHighValueConfirmation,
+    deliveryAddressLine: row.deliveryAddressLine,
+    deliveryLat: row.deliveryLat,
+    deliveryLng: row.deliveryLng,
     expiresAt: row.expiresAt,
     consumedAt: row.consumedAt ?? null,
     createdAt: row.createdAt,
   };
 }
 
-function mapOrder(row: typeof orders.$inferSelect, items: OrderItemRecord[]): OrderRecord {
+function mapGenieState(row: typeof genieStates.$inferSelect): GenieGateState {
   return {
-    id: row.id,
-    userId: row.userId,
-    restaurantId: row.restaurantId,
-    restaurantNameSnapshot: row.restaurantNameSnapshot,
-    confirmationId: row.confirmationId,
-    deliveryAddressLine: row.deliveryAddressLine,
-    deliveryLat: row.deliveryLat,
-    deliveryLng: row.deliveryLng,
-    subtotalPaise: row.subtotalPaise,
-    deliveryFeePaise: row.deliveryFeePaise,
-    taxesPaise: row.taxesPaise,
-    totalPaise: row.totalPaise,
-    statusOverride: (row.statusOverride as 'CANCELLED' | null) ?? null,
-    cancelReason: row.cancelReason ?? null,
-    cancelledAt: row.cancelledAt ?? null,
-    placedAt: row.placedAt,
-    acceptedAt: row.acceptedAt,
-    preparingAt: row.preparingAt,
-    outForDeliveryAt: row.outForDeliveryAt,
-    deliveredAt: row.deliveredAt,
-    etaMinutes: row.etaMinutes,
-    items,
+    currentTurn: row.currentTurn,
+    lastPreviewTurn: row.lastPreviewTurn ?? null,
+    lastPreviewConfirmationId: row.lastPreviewConfirmationId ?? null,
+    lastPreviewCartHash: row.lastPreviewCartHash ?? null,
+    lastPreviewRequiresHighValue: row.lastPreviewRequiresHighValue,
+    lastPreviewTotalPaise: row.lastPreviewTotalPaise ?? null,
+    firstConfirmAtTurn: row.firstConfirmAtTurn ?? null,
+    lastCartChangeTurn: row.lastCartChangeTurn,
   };
 }
 
-function buildCoreTx(executor: any): CoreTx {
-  const tx: CoreTx = {
+export function createDrizzleRepository(db: DrizzleDb): AppRepository {
+  return {
+    async createUserWithProfile(user, profile, now) {
+      return db.transaction(async (tx) => {
+        const [u] = await tx
+          .insert(users)
+          .values({
+            ...user,
+            createdAt: now,
+          })
+          .returning();
+        const [p] = await tx
+          .insert(userProfiles)
+          .values({
+            ...profile,
+            updatedAt: now,
+          })
+          .returning();
+        return {
+          user: u as UserRecord,
+          profile: mapProfile(p!),
+        };
+      });
+    },
+
+    async findUserByEmail(email) {
+      const [row] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email.trim().toLowerCase()))
+        .limit(1);
+      return (row as UserRecord | undefined) ?? null;
+    },
+
+    async findUserById(userId) {
+      const [row] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+      return (row as UserRecord | undefined) ?? null;
+    },
+
     async getProfile(userId) {
-      const [row] = await executor.select().from(profiles).where(eq(profiles.userId, userId));
+      const [row] = await db
+        .select()
+        .from(userProfiles)
+        .where(eq(userProfiles.userId, userId))
+        .limit(1);
       return row ? mapProfile(row) : null;
     },
 
-    async getRestaurantById(restaurantId) {
-      const [row] = await executor.select().from(restaurants).where(eq(restaurants.id, restaurantId));
-      return row ? mapRestaurant(row) : null;
-    },
-
-    async getDishById(dishId) {
-      const [row] = await executor.select().from(dishes).where(eq(dishes.id, dishId));
-      return row ? mapDish(row) : null;
-    },
-
-    async getDishesByIds(dishIds) {
-      if (dishIds.length === 0) return [];
-      const rows = await executor.select().from(dishes).where(inArray(dishes.id, dishIds));
-      return rows.map(mapDish);
-    },
-
-    async getCart(userId) {
-      const [cartRow] = await executor.select().from(carts).where(eq(carts.userId, userId));
-      if (!cartRow) return null;
-      const itemRows = await executor
-        .select()
-        .from(cartItems)
-        .where(eq(cartItems.cartId, cartRow.id));
-      return {
-        id: cartRow.id,
-        userId: cartRow.userId,
-        restaurantId: cartRow.restaurantId ?? null,
-        items: itemRows.map((i: typeof cartItems.$inferSelect) => ({
-          dishId: i.dishId,
-          quantity: i.quantity,
-        })),
-        updatedAt: cartRow.updatedAt,
-      };
-    },
-
-    async ensureCart(userId) {
-      const existing = await tx.getCart(userId);
-      if (existing) return existing;
-      const id = randomUUID();
-      const now = new Date();
-      await executor
-        .insert(carts)
-        .values({ id, userId, restaurantId: null, updatedAt: now })
-        .onConflictDoNothing();
-      const created = await tx.getCart(userId);
-      if (!created) throw new Error('Failed to create cart');
-      return created;
-    },
-
-    async setCartState(userId, restaurantId, items: CartItemRecord[], now: Date): Promise<CartRecord> {
-      const cart = await tx.ensureCart(userId);
-      await executor
-        .update(carts)
-        .set({ restaurantId, updatedAt: now })
-        .where(eq(carts.id, cart.id));
-      await executor.delete(cartItems).where(eq(cartItems.cartId, cart.id));
-      if (items.length > 0) {
-        await executor.insert(cartItems).values(
-          items.map((item) => ({
-            cartId: cart.id,
-            dishId: item.dishId,
-            quantity: item.quantity,
-          })),
-        );
-      }
-      return {
-        id: cart.id,
-        userId,
-        restaurantId,
-        items,
-        updatedAt: now,
-      };
-    },
-
-    async createConfirmation(record) {
-      const [row] = await executor
-        .insert(orderConfirmations)
-        .values({
-          id: record.id,
-          userId: record.userId,
-          cartSnapshotHash: record.cartSnapshotHash,
-          totalPaise: record.totalPaise,
-          requiresHighValueConfirm: record.requiresHighValueConfirm,
-          expiresAt: record.expiresAt,
-          consumedAt: record.consumedAt,
-          createdAt: record.createdAt,
-        })
+    async updateProfile(userId, patch, now) {
+      const [row] = await db
+        .update(userProfiles)
+        .set({ ...patch, updatedAt: now })
+        .where(eq(userProfiles.userId, userId))
         .returning();
-      return mapConfirmation(row);
-    },
-
-    async getConfirmationById(id) {
-      const [row] = await executor
-        .select()
-        .from(orderConfirmations)
-        .where(eq(orderConfirmations.id, id));
-      return row ? mapConfirmation(row) : null;
-    },
-
-    /**
-     * Atomic single-use consume: only succeeds if unconsumed, unexpired, and owned by userId.
-     */
-    async tryConsumeConfirmation(id, userId, now) {
-      const [row] = await executor
-        .update(orderConfirmations)
-        .set({ consumedAt: now })
-        .where(
-          and(
-            eq(orderConfirmations.id, id),
-            eq(orderConfirmations.userId, userId),
-            isNull(orderConfirmations.consumedAt),
-            gt(orderConfirmations.expiresAt, now),
-          ),
-        )
-        .returning();
-      return row ? mapConfirmation(row) : null;
-    },
-
-    async createOrder(record) {
-      await executor.insert(orders).values({
-        id: record.id,
-        userId: record.userId,
-        restaurantId: record.restaurantId,
-        restaurantNameSnapshot: record.restaurantNameSnapshot,
-        confirmationId: record.confirmationId,
-        deliveryAddressLine: record.deliveryAddressLine,
-        deliveryLat: record.deliveryLat,
-        deliveryLng: record.deliveryLng,
-        subtotalPaise: record.subtotalPaise,
-        deliveryFeePaise: record.deliveryFeePaise,
-        taxesPaise: record.taxesPaise,
-        totalPaise: record.totalPaise,
-        statusOverride: record.statusOverride,
-        cancelReason: record.cancelReason,
-        cancelledAt: record.cancelledAt,
-        placedAt: record.placedAt,
-        acceptedAt: record.acceptedAt,
-        preparingAt: record.preparingAt,
-        outForDeliveryAt: record.outForDeliveryAt,
-        deliveredAt: record.deliveredAt,
-        etaMinutes: record.etaMinutes,
-      });
-
-      if (record.items.length > 0) {
-        await executor.insert(orderItems).values(
-          record.items.map((item) => ({
-            orderId: record.id,
-            dishId: item.dishId,
-            dishNameSnapshot: item.dishNameSnapshot,
-            vegTypeSnapshot: item.vegTypeSnapshot,
-            unitPricePaise: item.unitPricePaise,
-            quantity: item.quantity,
-            lineTotalPaise: item.lineTotalPaise,
-          })),
-        );
+      if (!row) {
+        throw new AppError('NOT_FOUND', 'User profile not found.', 'Sign in again.', 404);
       }
-
-      return record;
-    },
-
-    async getOrderById(orderId) {
-      const [row] = await executor.select().from(orders).where(eq(orders.id, orderId));
-      if (!row) return null;
-      const itemRows = await executor
-        .select()
-        .from(orderItems)
-        .where(eq(orderItems.orderId, orderId));
-      return mapOrder(
-        row,
-        itemRows.map((i: typeof orderItems.$inferSelect) => ({
-          dishId: i.dishId,
-          dishNameSnapshot: i.dishNameSnapshot,
-          vegTypeSnapshot: i.vegTypeSnapshot,
-          unitPricePaise: i.unitPricePaise,
-          quantity: i.quantity,
-          lineTotalPaise: i.lineTotalPaise,
-        })),
-      );
-    },
-
-    async cancelOrderRow(orderId, userId, reason, now) {
-      const [row] = await executor
-        .update(orders)
-        .set({
-          statusOverride: 'CANCELLED',
-          cancelReason: reason,
-          cancelledAt: now,
-        })
-        .where(and(eq(orders.id, orderId), eq(orders.userId, userId)))
-        .returning();
-      if (!row) return null;
-      const itemRows = await executor
-        .select()
-        .from(orderItems)
-        .where(eq(orderItems.orderId, orderId));
-      return mapOrder(
-        row,
-        itemRows.map((i: typeof orderItems.$inferSelect) => ({
-          dishId: i.dishId,
-          dishNameSnapshot: i.dishNameSnapshot,
-          vegTypeSnapshot: i.vegTypeSnapshot,
-          unitPricePaise: i.unitPricePaise,
-          quantity: i.quantity,
-          lineTotalPaise: i.lineTotalPaise,
-        })),
-      );
-    },
-  };
-
-  return tx;
-}
-
-export interface DrizzleAppRepository extends CoreRepository {
-  createUserWithProfile(
-    user: Omit<UserRecord, 'createdAt'>,
-    profile: Omit<ProfileRecord, 'updatedAt'>,
-    now: Date,
-  ): Promise<{ user: UserRecord; profile: ProfileRecord }>;
-  getUserByEmail(email: string): Promise<UserRecord | null>;
-  getUserById(userId: string): Promise<UserRecord | null>;
-  updateUserName(userId: string, name: string): Promise<void>;
-  upsertProfile(profile: ProfileRecord): Promise<ProfileRecord>;
-  createAuthToken(token: AuthTokenRecord): Promise<void>;
-  getActiveAuthTokenByHash(tokenHash: string, now: Date): Promise<AuthTokenRecord | null>;
-  revokeAuthTokenByHash(tokenHash: string, now: Date): Promise<void>;
-  getGenieState(userId: string, conversationId: string): Promise<{
-    userId: string;
-    conversationId: string;
-    currentTurn: number;
-    pendingPreview: {
-      confirmationId: string;
-      totalPaise: number;
-      requiresHighValueConfirmation: boolean;
-      shownAtTurn: number;
-      firstConfirmAtTurn: number | null;
-    } | null;
-  } | null>;
-  saveGenieState(state: {
-    userId: string;
-    conversationId: string;
-    currentTurn: number;
-    pendingPreview: {
-      confirmationId: string;
-      totalPaise: number;
-      requiresHighValueConfirmation: boolean;
-      shownAtTurn: number;
-      firstConfirmAtTurn: number | null;
-    } | null;
-  }): Promise<void>;
-  voidGeniePreviewsForUser(userId: string): Promise<void>;
-}
-
-export function createDrizzleRepository(db: AppDb): DrizzleAppRepository {
-  const anyDb = db as any;
-  const baseTx = buildCoreTx(anyDb);
-
-  return {
-    ...baseTx,
-
-    async withTransaction<T>(fn: (tx: CoreTx) => Promise<T>): Promise<T> {
-      return anyDb.transaction(async (trx: any) => fn(buildCoreTx(trx)));
-    },
-
-    async listRestaurants() {
-      const rows = await anyDb.select().from(restaurants);
-      return rows.map(mapRestaurant);
-    },
-
-    async listDishesByRestaurant(restaurantId) {
-      const rows = await anyDb
-        .select()
-        .from(dishes)
-        .where(eq(dishes.restaurantId, restaurantId));
-      return rows.map(mapDish);
-    },
-
-    async listAllDishes() {
-      const rows = await anyDb.select().from(dishes);
-      return rows.map(mapDish);
-    },
-
-    async listOrdersByUser(userId) {
-      const orderRows = await anyDb
-        .select()
-        .from(orders)
-        .where(eq(orders.userId, userId))
-        .orderBy(desc(orders.placedAt));
-      if (orderRows.length === 0) return [];
-      const orderIds = orderRows.map((o: typeof orders.$inferSelect) => o.id);
-      const itemRows = await anyDb
-        .select()
-        .from(orderItems)
-        .where(inArray(orderItems.orderId, orderIds));
-      const itemsByOrder = new Map<string, OrderItemRecord[]>();
-      for (const i of itemRows as Array<typeof orderItems.$inferSelect>) {
-        const list = itemsByOrder.get(i.orderId) ?? [];
-        list.push({
-          dishId: i.dishId,
-          dishNameSnapshot: i.dishNameSnapshot,
-          vegTypeSnapshot: i.vegTypeSnapshot,
-          unitPricePaise: i.unitPricePaise,
-          quantity: i.quantity,
-          lineTotalPaise: i.lineTotalPaise,
-        });
-        itemsByOrder.set(i.orderId, list);
-      }
-      return orderRows.map((row: typeof orders.$inferSelect) =>
-        mapOrder(row, itemsByOrder.get(row.id) ?? []),
-      );
-    },
-
-    async createUserWithProfile(user, profile, now) {
-      await anyDb.transaction(async (trx: any) => {
-        await trx.insert(users).values({
-          id: user.id,
-          email: user.email,
-          passwordHash: user.passwordHash,
-          name: user.name,
-          isEvalUser: user.isEvalUser,
-          createdAt: now,
-        });
-        await trx.insert(profiles).values({
-          userId: profile.userId,
-          city: profile.city,
-          addressLine: profile.addressLine,
-          lat: profile.lat,
-          lng: profile.lng,
-          diet: profile.diet,
-          allergens: profile.allergens,
-          defaultBudgetPaise: profile.defaultBudgetPaise,
-          updatedAt: now,
-        });
-      });
-      return {
-        user: { ...user, createdAt: now },
-        profile: { ...profile, updatedAt: now },
-      };
-    },
-
-    async getUserByEmail(email) {
-      const [row] = await anyDb
-        .select()
-        .from(users)
-        .where(eq(users.email, email.toLowerCase()));
-      return row ?? null;
-    },
-
-    async getUserById(userId) {
-      const [row] = await anyDb.select().from(users).where(eq(users.id, userId));
-      return row ?? null;
-    },
-
-    async updateUserName(userId, name) {
-      await anyDb.update(users).set({ name }).where(eq(users.id, userId));
-    },
-
-    async upsertProfile(profile) {
-      await anyDb
-        .update(profiles)
-        .set({
-          city: profile.city,
-          addressLine: profile.addressLine,
-          lat: profile.lat,
-          lng: profile.lng,
-          diet: profile.diet,
-          allergens: profile.allergens,
-          defaultBudgetPaise: profile.defaultBudgetPaise,
-          updatedAt: profile.updatedAt,
-        })
-        .where(eq(profiles.userId, profile.userId));
-      return profile;
+      return mapProfile(row);
     },
 
     async createAuthToken(token) {
-      await anyDb.insert(authTokens).values({
-        id: token.id,
-        userId: token.userId,
-        tokenHash: token.tokenHash,
-        kind: token.kind,
-        expiresAt: token.expiresAt,
-        revokedAt: token.revokedAt,
-      });
+      const [row] = await db.insert(authTokens).values(token).returning();
+      return row as AuthTokenRecord;
     },
 
-    async getActiveAuthTokenByHash(tokenHash, now) {
-      const [row] = await anyDb
+    async findValidAuthToken(tokenHash, now) {
+      const [row] = await db
         .select()
         .from(authTokens)
         .where(
@@ -516,94 +170,319 @@ export function createDrizzleRepository(db: AppDb): DrizzleAppRepository {
             isNull(authTokens.revokedAt),
             gt(authTokens.expiresAt, now),
           ),
-        );
-      if (!row) return null;
-      return {
-        id: row.id,
-        userId: row.userId,
-        tokenHash: row.tokenHash,
-        kind: row.kind as 'session' | 'eval',
-        expiresAt: row.expiresAt,
-        revokedAt: row.revokedAt ?? null,
-      };
+        )
+        .limit(1);
+      return (row as AuthTokenRecord | undefined) ?? null;
     },
 
-    async revokeAuthTokenByHash(tokenHash, now) {
-      await anyDb
+    async revokeAuthToken(tokenHash, now) {
+      await db
         .update(authTokens)
         .set({ revokedAt: now })
         .where(eq(authTokens.tokenHash, tokenHash));
     },
 
-    async getGenieState(userId, conversationId) {
-      const [row] = await anyDb
+    async listRestaurants() {
+      const rows = await db.select().from(restaurants);
+      return rows as RestaurantRecord[];
+    },
+
+    async getRestaurantById(restaurantId) {
+      const [row] = await db
         .select()
-        .from(genieStates)
-        .where(
-          and(
-            eq(genieStates.userId, userId),
-            eq(genieStates.conversationId, conversationId),
-          ),
-        );
-      if (!row) return null;
+        .from(restaurants)
+        .where(eq(restaurants.id, restaurantId))
+        .limit(1);
+      return (row as RestaurantRecord | undefined) ?? null;
+    },
+
+    async listAllDishes() {
+      const rows = await db.select().from(dishes);
+      return rows.map(mapDish);
+    },
+
+    async listDishesByRestaurant(restaurantId) {
+      const rows = await db
+        .select()
+        .from(dishes)
+        .where(eq(dishes.restaurantId, restaurantId));
+      return rows.map(mapDish);
+    },
+
+    async getDishById(dishId) {
+      const [row] = await db.select().from(dishes).where(eq(dishes.id, dishId)).limit(1);
+      return row ? mapDish(row) : null;
+    },
+
+    async getCart(userId) {
+      const [cartRow] = await db
+        .select()
+        .from(carts)
+        .where(eq(carts.userId, userId))
+        .limit(1);
+      const itemRows = await db
+        .select()
+        .from(cartItems)
+        .where(eq(cartItems.userId, userId));
       return {
-        userId: row.userId,
-        conversationId: row.conversationId,
-        currentTurn: row.currentTurn,
-        pendingPreview:
-          row.pendingConfirmationId &&
-          row.pendingTotalPaise !== null &&
-          row.pendingShownAtTurn !== null
-            ? {
-                confirmationId: row.pendingConfirmationId,
-                totalPaise: row.pendingTotalPaise,
-                requiresHighValueConfirmation: Boolean(row.pendingRequiresHighValue),
-                shownAtTurn: row.pendingShownAtTurn,
-                firstConfirmAtTurn: row.pendingFirstConfirmAtTurn ?? null,
-              }
-            : null,
+        cart: (cartRow as CartRecord | undefined) ?? null,
+        items: itemRows as CartItemRecord[],
       };
     },
 
-    async saveGenieState(state) {
-      const p = state.pendingPreview;
-      await anyDb
+    async setCartItem(userId, restaurantId, dishId, quantity, replaceCart, now) {
+      await db.transaction(async (tx) => {
+        if (replaceCart) {
+          await tx.delete(cartItems).where(eq(cartItems.userId, userId));
+        }
+
+        await tx
+          .insert(carts)
+          .values({ userId, restaurantId, updatedAt: now })
+          .onConflictDoUpdate({
+            target: carts.userId,
+            set: { restaurantId, updatedAt: now },
+          });
+
+        if (quantity <= 0) {
+          await tx
+            .delete(cartItems)
+            .where(and(eq(cartItems.userId, userId), eq(cartItems.dishId, dishId)));
+        } else {
+          await tx
+            .insert(cartItems)
+            .values({
+              id: randomUUID(),
+              userId,
+              restaurantId,
+              dishId,
+              quantity,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .onConflictDoUpdate({
+              target: [cartItems.userId, cartItems.dishId],
+              set: { restaurantId, quantity, updatedAt: now },
+            });
+        }
+
+        const remaining = await tx
+          .select({ id: cartItems.id })
+          .from(cartItems)
+          .where(eq(cartItems.userId, userId))
+          .limit(1);
+        if (remaining.length === 0) {
+          await tx
+            .update(carts)
+            .set({ restaurantId: null, updatedAt: now })
+            .where(eq(carts.userId, userId));
+        }
+      });
+    },
+
+    async clearCart(userId, now) {
+      await db.transaction(async (tx) => {
+        await tx.delete(cartItems).where(eq(cartItems.userId, userId));
+        await tx
+          .insert(carts)
+          .values({ userId, restaurantId: null, updatedAt: now })
+          .onConflictDoUpdate({
+            target: carts.userId,
+            set: { restaurantId: null, updatedAt: now },
+          });
+      });
+    },
+
+    async createConfirmation(confirmation) {
+      const [row] = await db
+        .insert(orderConfirmations)
+        .values({
+          ...confirmation,
+          consumedAt: null,
+        })
+        .returning();
+      return mapConfirmation(row!);
+    },
+
+    async getConfirmationById(confirmationId) {
+      const [row] = await db
+        .select()
+        .from(orderConfirmations)
+        .where(eq(orderConfirmations.id, confirmationId))
+        .limit(1);
+      return row ? mapConfirmation(row) : null;
+    },
+
+    async invalidatePendingConfirmations(userId, now) {
+      await db
+        .update(orderConfirmations)
+        .set({ expiresAt: new Date(now.getTime() - 1000) })
+        .where(
+          and(
+            eq(orderConfirmations.userId, userId),
+            isNull(orderConfirmations.consumedAt),
+            gt(orderConfirmations.expiresAt, now),
+          ),
+        );
+    },
+
+    async placeOrderAtomic(input: PlaceOrderAtomicInput) {
+      return db.transaction(async (tx) => {
+        const [confRow] = await tx
+          .select()
+          .from(orderConfirmations)
+          .where(eq(orderConfirmations.id, input.confirmationId))
+          .limit(1);
+
+        if (!confRow) {
+          throw new AppError(
+            'CONFIRMATION_INVALID',
+            'Confirmation ID was not found.',
+            'Call preview_order to generate a valid confirmation ID.',
+            404,
+          );
+        }
+
+        const confirmation = mapConfirmation(confRow);
+        await input.validateInTx(confirmation);
+
+        // Single-use atomic conditional UPDATE prevents race-condition double orders
+        const [consumed] = await tx
+          .update(orderConfirmations)
+          .set({ consumedAt: input.now })
+          .where(
+            and(
+              eq(orderConfirmations.id, input.confirmationId),
+              eq(orderConfirmations.userId, input.userId),
+              isNull(orderConfirmations.consumedAt),
+              gt(orderConfirmations.expiresAt, input.now),
+            ),
+          )
+          .returning();
+
+        if (!consumed) {
+          throw new AppError(
+            'CONFIRMATION_USED',
+            'This confirmation ID was already consumed or expired.',
+            'Call preview_order to generate a fresh confirmation ID.',
+            409,
+          );
+        }
+
+        const [orderRow] = await tx
+          .insert(orders)
+          .values({
+            ...input.newOrder,
+            cancelledAt: null,
+            cancelReason: null,
+          })
+          .returning();
+
+        const insertedItems: OrderItemRecord[] = [];
+        for (const item of input.newItems) {
+          const [itemRow] = await tx
+            .insert(orderItems)
+            .values({
+              id: randomUUID(),
+              ...item,
+            })
+            .returning();
+          insertedItems.push(itemRow as OrderItemRecord);
+        }
+
+        // Empty the user's cart inside the same transaction
+        await tx.delete(cartItems).where(eq(cartItems.userId, input.userId));
+        await tx
+          .update(carts)
+          .set({ restaurantId: null, updatedAt: input.now })
+          .where(eq(carts.userId, input.userId));
+
+        return {
+          order: orderRow as OrderRecord,
+          items: insertedItems,
+        };
+      });
+    },
+
+    async listOrdersByUser(userId) {
+      const orderRows = await db
+        .select()
+        .from(orders)
+        .where(eq(orders.userId, userId))
+        .orderBy(desc(orders.placedAt));
+
+      const results: Array<{ order: OrderRecord; items: OrderItemRecord[] }> = [];
+      for (const order of orderRows) {
+        const items = await db
+          .select()
+          .from(orderItems)
+          .where(eq(orderItems.orderId, order.id));
+        results.push({ order: order as OrderRecord, items: items as OrderItemRecord[] });
+      }
+      return results;
+    },
+
+    async getOrderById(orderId) {
+      const [order] = await db.select().from(orders).where(eq(orders.id, orderId)).limit(1);
+      if (!order) return null;
+      const items = await db.select().from(orderItems).where(eq(orderItems.orderId, order.id));
+      return { order: order as OrderRecord, items: items as OrderItemRecord[] };
+    },
+
+    async cancelOrder(orderId, userId, now, reason) {
+      const [updated] = await db
+        .update(orders)
+        .set({ cancelledAt: now, cancelReason: reason })
+        .where(and(eq(orders.id, orderId), eq(orders.userId, userId)))
+        .returning();
+      if (!updated) {
+        throw new AppError('NOT_FOUND', 'Order not found.', 'Check the order ID.', 404);
+      }
+      return updated as OrderRecord;
+    },
+
+    async getGenieState(userId, conversationId) {
+      const key = `${userId}::${conversationId}`;
+      const [row] = await db
+        .select()
+        .from(genieStates)
+        .where(eq(genieStates.key, key))
+        .limit(1);
+      return row ? mapGenieState(row) : null;
+    },
+
+    async upsertGenieState(userId, conversationId, state, now) {
+      const key = `${userId}::${conversationId}`;
+      await db
         .insert(genieStates)
         .values({
-          userId: state.userId,
-          conversationId: state.conversationId,
-          currentTurn: state.currentTurn,
-          pendingConfirmationId: p?.confirmationId ?? null,
-          pendingTotalPaise: p?.totalPaise ?? null,
-          pendingRequiresHighValue: p?.requiresHighValueConfirmation ?? null,
-          pendingShownAtTurn: p?.shownAtTurn ?? null,
-          pendingFirstConfirmAtTurn: p?.firstConfirmAtTurn ?? null,
-          updatedAt: new Date(),
+          key,
+          userId,
+          conversationId,
+          ...state,
+          updatedAt: now,
         })
         .onConflictDoUpdate({
-          target: [genieStates.userId, genieStates.conversationId],
+          target: genieStates.key,
           set: {
-            currentTurn: state.currentTurn,
-            pendingConfirmationId: p?.confirmationId ?? null,
-            pendingTotalPaise: p?.totalPaise ?? null,
-            pendingRequiresHighValue: p?.requiresHighValueConfirmation ?? null,
-            pendingShownAtTurn: p?.shownAtTurn ?? null,
-            pendingFirstConfirmAtTurn: p?.firstConfirmAtTurn ?? null,
-            updatedAt: new Date(),
+            ...state,
+            updatedAt: now,
           },
         });
     },
 
-    async voidGeniePreviewsForUser(userId) {
-      await anyDb
+    async voidGeniePendingConfirmations(userId, now) {
+      await db
         .update(genieStates)
         .set({
-          pendingConfirmationId: null,
-          pendingTotalPaise: null,
-          pendingRequiresHighValue: null,
-          pendingShownAtTurn: null,
-          pendingFirstConfirmAtTurn: null,
-          updatedAt: new Date(),
+          lastPreviewTurn: null,
+          lastPreviewConfirmationId: null,
+          lastPreviewCartHash: null,
+          lastPreviewRequiresHighValue: false,
+          lastPreviewTotalPaise: null,
+          firstConfirmAtTurn: null,
+          lastCartChangeTurn: sql`${genieStates.currentTurn}`,
+          updatedAt: now,
         })
         .where(eq(genieStates.userId, userId));
     },

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import {
   cancelOrderForUser,
   getOrderForUser,
-  getUsualSuggestions,
+  getUsualOrderForUser,
   listOrdersForUser,
   placeOrderForUser,
   previewOrderForUser,
@@ -13,76 +13,32 @@ import {
   PreviewOrderInputSchema,
 } from '@twiggy/shared';
 import type { AppContext } from '../context.js';
-import {
-  requireAuth,
-  requireAuthOrQueryToken,
-  type AuthenticatedRequest,
-} from '../middleware/auth.js';
+import { createAuthMiddleware, type AuthenticatedRequest } from '../middleware/auth.js';
 
 export function createOrdersRouter(ctx: AppContext): Router {
   const router = Router();
+  const requireAuth = createAuthMiddleware(ctx);
+  const requireAuthOrQuery = createAuthMiddleware(ctx, { allowQueryToken: true });
 
-  /**
-   * SSE live order tracking stream. Supports Bearer header or `?token=` query param
-   * for browser EventSource compatibility, always scoped strictly to the verified user.
-   */
-  router.get('/:id/stream', requireAuthOrQueryToken(ctx), async (req: AuthenticatedRequest, res, next) => {
+  router.get('/', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
-      const orderId = String(req.params.id);
-      const initial = await getOrderForUser(ctx.repo, req.auth!.userId, orderId, ctx.clock.now());
-
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.flushHeaders();
-
-      let lastStatus = initial.status;
-      const sendEvent = (event: string, data: unknown) => {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      };
-
-      sendEvent('status', { order: initial });
-
-      if (initial.status === 'DELIVERED' || initial.status === 'CANCELLED') {
-        res.end();
-        return;
-      }
-
-      const interval = setInterval(async () => {
-        try {
-          const latest = await getOrderForUser(
-            ctx.repo,
-            req.auth!.userId,
-            orderId,
-            ctx.clock.now(),
-          );
-          if (latest.status !== lastStatus) {
-            lastStatus = latest.status;
-            sendEvent('status', { order: latest });
-          } else {
-            res.write(': keepalive\n\n');
-          }
-          if (latest.status === 'DELIVERED' || latest.status === 'CANCELLED') {
-            clearInterval(interval);
-            res.end();
-          }
-        } catch {
-          clearInterval(interval);
-          res.end();
-        }
-      }, 2000);
-
-      req.on('close', () => {
-        clearInterval(interval);
-      });
+      const orders = await listOrdersForUser(ctx.repo, req.auth!.userId, ctx.clock.now());
+      res.json({ orders });
     } catch (err) {
       next(err);
     }
   });
 
-  router.use(requireAuth(ctx));
+  router.get('/usual', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const usual = await getUsualOrderForUser(ctx.repo, req.auth!.userId);
+      res.json({ usual });
+    } catch (err) {
+      next(err);
+    }
+  });
 
-  router.post('/preview', async (req: AuthenticatedRequest, res, next) => {
+  router.post('/preview', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
       const input = PreviewOrderInputSchema.parse(req.body ?? {});
       const preview = await previewOrderForUser(ctx.repo, req.auth!.userId, input, ctx.clock.now());
@@ -92,7 +48,7 @@ export function createOrdersRouter(ctx: AppContext): Router {
     }
   });
 
-  router.post('/', async (req: AuthenticatedRequest, res, next) => {
+  router.post('/', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
       const input = PlaceOrderInputSchema.parse(req.body);
       const order = await placeOrderForUser(
@@ -108,46 +64,76 @@ export function createOrdersRouter(ctx: AppContext): Router {
     }
   });
 
-  router.get('/usual', async (req: AuthenticatedRequest, res, next) => {
+  router.get('/:id', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
-      const suggestions = await getUsualSuggestions(ctx.repo, req.auth!.userId);
-      res.json({ suggestions });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.get('/', async (req: AuthenticatedRequest, res, next) => {
-    try {
-      const orders = await listOrdersForUser(ctx.repo, req.auth!.userId, ctx.clock.now());
-      res.json({ orders });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.get('/:id', async (req: AuthenticatedRequest, res, next) => {
-    try {
-      const orderId = String(req.params.id);
-      const order = await getOrderForUser(ctx.repo, req.auth!.userId, orderId, ctx.clock.now());
+      const order = await getOrderForUser(ctx.repo, req.auth!.userId, req.params.id, ctx.clock.now());
       res.json({ order });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/:id/cancel', async (req: AuthenticatedRequest, res, next) => {
+  router.post('/:id/cancel', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
-      const orderId = String(req.params.id);
       const input = CancelOrderInputSchema.parse(req.body ?? {});
       const order = await cancelOrderForUser(
         ctx.repo,
         req.auth!.userId,
-        orderId,
+        req.params.id,
         input.reason,
         ctx.clock.now(),
       );
       res.json({ order });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // G3: Live order status pushed over Server-Sent Events
+  router.get('/:id/stream', requireAuthOrQuery, async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const orderId = req.params.id;
+      const userId = req.auth!.userId;
+      // Verify ownership before starting SSE stream
+      let current = await getOrderForUser(ctx.repo, userId, orderId, ctx.clock.now());
+
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const send = () => {
+        res.write(`event: order\ndata: ${JSON.stringify({ order: current })}\n\n`);
+      };
+
+      send();
+      if (current.status === 'DELIVERED' || current.status === 'CANCELLED') {
+        res.end();
+        return;
+      }
+
+      const interval = setInterval(async () => {
+        try {
+          const nextOrder = await getOrderForUser(ctx.repo, userId, orderId, ctx.clock.now());
+          if (nextOrder.status !== current.status || nextOrder.cancelledAt !== current.cancelledAt) {
+            current = nextOrder;
+            send();
+          } else {
+            res.write(`: heartbeat\n\n`);
+          }
+          if (current.status === 'DELIVERED' || current.status === 'CANCELLED') {
+            clearInterval(interval);
+            res.end();
+          }
+        } catch {
+          clearInterval(interval);
+          res.end();
+        }
+      }, 2000);
+
+      req.on('close', () => {
+        clearInterval(interval);
+      });
     } catch (err) {
       next(err);
     }

@@ -1,14 +1,14 @@
 import { Router } from 'express';
-import { AppError, normalizeAllergenList } from '@twiggy/core';
+import { AppError, normalizeAllergenList, rupeesToPaise } from '@twiggy/core';
 import { CITY_DEFAULT_COORDS, UpdateProfileInputSchema } from '@twiggy/shared';
 import type { AppContext } from '../context.js';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import { createAuthMiddleware, type AuthenticatedRequest } from '../middleware/auth.js';
 
 export function createProfileRouter(ctx: AppContext): Router {
   const router = Router();
-  router.use(requireAuth(ctx));
+  const requireAuth = createAuthMiddleware(ctx);
 
-  router.get('/', async (req: AuthenticatedRequest, res, next) => {
+  router.get('/', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
       const profile = await ctx.repo.getProfile(req.auth!.userId);
       if (!profile) {
@@ -20,45 +20,40 @@ export function createProfileRouter(ctx: AppContext): Router {
     }
   });
 
-  router.put('/', async (req: AuthenticatedRequest, res, next) => {
+  router.patch('/', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
-      const input = UpdateProfileInputSchema.parse(req.body);
-      const existing = await ctx.repo.getProfile(req.auth!.userId);
-      if (!existing) {
-        throw new AppError('NOT_FOUND', 'Profile not found.', 'Sign in again.', 404);
+      const input = UpdateProfileInputSchema.parse(req.body ?? {});
+      const now = ctx.clock.now();
+      const patch: Parameters<typeof ctx.repo.updateProfile>[1] = {};
+
+      if (input.city !== undefined) {
+        patch.city = input.city;
+        if (input.lat === undefined && input.lng === undefined) {
+          patch.lat = CITY_DEFAULT_COORDS[input.city].lat;
+          patch.lng = CITY_DEFAULT_COORDS[input.city].lng;
+        }
+        if (input.addressLine === undefined) {
+          patch.addressLine = CITY_DEFAULT_COORDS[input.city].addressLine;
+        }
       }
-
-      if (input.name !== undefined) {
-        await ctx.repo.updateUserName(req.auth!.userId, input.name);
-      }
-
-      const cityChanged = input.city !== undefined && input.city !== existing.city;
-      const cityDefaults = input.city ? CITY_DEFAULT_COORDS[input.city] : null;
-
-      let nextBudgetPaise = existing.defaultBudgetPaise;
+      if (input.addressLine !== undefined) patch.addressLine = input.addressLine;
+      if (input.lat !== undefined) patch.lat = input.lat;
+      if (input.lng !== undefined) patch.lng = input.lng;
+      if (input.diet !== undefined) patch.diet = input.diet;
+      if (input.allergens !== undefined) patch.allergens = normalizeAllergenList(input.allergens);
       if (input.defaultBudgetPaise !== undefined) {
-        nextBudgetPaise = input.defaultBudgetPaise;
+        patch.defaultBudgetPaise = input.defaultBudgetPaise;
       } else if (input.defaultBudget !== undefined) {
-        nextBudgetPaise = input.defaultBudget === null ? null : Math.round(input.defaultBudget * 100);
+        patch.defaultBudgetPaise =
+          input.defaultBudget === null ? null : rupeesToPaise(input.defaultBudget);
       }
 
-      const updated = await ctx.repo.upsertProfile({
-        userId: req.auth!.userId,
-        city: input.city ?? existing.city,
-        addressLine:
-          input.addressLine ?? (cityChanged && cityDefaults ? cityDefaults.addressLine : existing.addressLine),
-        lat: input.lat ?? (cityChanged && cityDefaults ? cityDefaults.lat : existing.lat),
-        lng: input.lng ?? (cityChanged && cityDefaults ? cityDefaults.lng : existing.lng),
-        diet: input.diet ?? existing.diet,
-        allergens:
-          input.allergens !== undefined
-            ? normalizeAllergenList(input.allergens)
-            : existing.allergens,
-        defaultBudgetPaise: nextBudgetPaise,
-        updatedAt: ctx.clock.now(),
-      });
+      const profile = await ctx.repo.updateProfile(req.auth!.userId, patch, now);
+      // Profile changes (address, diet, allergens) invalidate pending confirmations (Rules 5 & 6)
+      await ctx.repo.invalidatePendingConfirmations(req.auth!.userId, now);
+      await ctx.repo.voidGeniePendingConfirmations(req.auth!.userId, now);
 
-      res.json({ profile: updated });
+      res.json({ profile });
     } catch (err) {
       next(err);
     }

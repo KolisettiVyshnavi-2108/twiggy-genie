@@ -1,135 +1,149 @@
 CREATE TABLE IF NOT EXISTS users (
-  id UUID PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  name TEXT NOT NULL,
-  is_eval_user BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  id text PRIMARY KEY,
+  email text NOT NULL UNIQUE,
+  password_hash text NOT NULL,
+  name text NOT NULL,
+  is_eval_user boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS profiles (
-  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  city TEXT NOT NULL,
-  address_line TEXT NOT NULL,
-  lat DOUBLE PRECISION NOT NULL,
-  lng DOUBLE PRECISION NOT NULL,
-  diet TEXT NOT NULL DEFAULT 'nonveg' CHECK (diet IN ('veg', 'jain', 'eggetarian', 'nonveg')),
-  allergens TEXT[] NOT NULL DEFAULT '{}',
-  default_budget_paise INTEGER CHECK (default_budget_paise IS NULL OR default_budget_paise > 0),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE TABLE IF NOT EXISTS user_profiles (
+  user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  city text NOT NULL,
+  address_line text NOT NULL,
+  lat double precision NOT NULL,
+  lng double precision NOT NULL,
+  diet text NOT NULL DEFAULT 'nonveg',
+  allergens jsonb NOT NULL DEFAULT '[]'::jsonb,
+  default_budget_paise integer,
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS auth_tokens (
-  id UUID PRIMARY KEY,
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  kind TEXT NOT NULL DEFAULT 'session' CHECK (kind IN ('session', 'eval')),
-  expires_at TIMESTAMPTZ NOT NULL,
-  revoked_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  kind text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS auth_tokens_user_idx ON auth_tokens(user_id);
 
 CREATE TABLE IF NOT EXISTS restaurants (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  city TEXT NOT NULL,
-  cuisine TEXT NOT NULL,
-  description TEXT NOT NULL,
-  lat DOUBLE PRECISION NOT NULL,
-  lng DOUBLE PRECISION NOT NULL,
-  rating REAL NOT NULL,
-  open_hours TEXT NOT NULL,
-  is_open BOOLEAN NOT NULL,
-  price_band INTEGER NOT NULL
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  city text NOT NULL,
+  cuisine text NOT NULL,
+  description text NOT NULL,
+  lat double precision NOT NULL,
+  lng double precision NOT NULL,
+  rating double precision NOT NULL,
+  open_hours text NOT NULL,
+  is_open boolean NOT NULL,
+  price_band integer NOT NULL
 );
-CREATE INDEX IF NOT EXISTS restaurants_city_idx ON restaurants(city);
 
 CREATE TABLE IF NOT EXISTS dishes (
-  id TEXT PRIMARY KEY,
-  restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  veg_type TEXT CHECK (veg_type IS NULL OR veg_type IN ('veg', 'egg', 'nonveg')),
-  jain_friendly BOOLEAN,
-  spice_level INTEGER NOT NULL CHECK (spice_level >= 0 AND spice_level <= 5),
-  allergens TEXT[],
-  price_paise INTEGER NOT NULL CHECK (price_paise >= 0),
-  prep_minutes INTEGER NOT NULL CHECK (prep_minutes >= 0),
-  rating REAL NOT NULL
+  id text PRIMARY KEY,
+  restaurant_id text NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  veg_type text,
+  jain_friendly boolean,
+  spice_level integer NOT NULL,
+  allergens jsonb,
+  price_paise integer NOT NULL,
+  prep_minutes integer NOT NULL,
+  rating double precision NOT NULL
 );
-CREATE INDEX IF NOT EXISTS dishes_restaurant_idx ON dishes(restaurant_id);
+
+CREATE INDEX IF NOT EXISTS dishes_restaurant_id_idx ON dishes(restaurant_id);
 
 CREATE TABLE IF NOT EXISTS carts (
-  id UUID PRIMARY KEY,
-  user_id UUID NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-  restaurant_id TEXT REFERENCES restaurants(id) ON DELETE SET NULL,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  restaurant_id text REFERENCES restaurants(id),
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS cart_items (
-  cart_id UUID NOT NULL REFERENCES carts(id) ON DELETE CASCADE,
-  dish_id TEXT NOT NULL REFERENCES dishes(id) ON DELETE CASCADE,
-  quantity INTEGER NOT NULL CHECK (quantity > 0),
-  PRIMARY KEY (cart_id, dish_id)
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  restaurant_id text NOT NULL REFERENCES restaurants(id),
+  dish_id text NOT NULL REFERENCES dishes(id),
+  quantity integer NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS cart_items_user_dish_idx ON cart_items(user_id, dish_id);
 
 CREATE TABLE IF NOT EXISTS order_confirmations (
-  id UUID PRIMARY KEY,
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  cart_snapshot_hash TEXT NOT NULL,
-  total_paise INTEGER NOT NULL CHECK (total_paise >= 0),
-  requires_high_value_confirm BOOLEAN NOT NULL DEFAULT FALSE,
-  expires_at TIMESTAMPTZ NOT NULL,
-  consumed_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  restaurant_id text NOT NULL REFERENCES restaurants(id),
+  cart_hash text NOT NULL,
+  subtotal_paise integer NOT NULL,
+  delivery_fee_paise integer NOT NULL,
+  taxes_paise integer NOT NULL,
+  total_paise integer NOT NULL,
+  budget_limit_paise integer,
+  requires_high_value_confirmation boolean NOT NULL DEFAULT false,
+  delivery_address_line text NOT NULL,
+  delivery_lat double precision NOT NULL,
+  delivery_lng double precision NOT NULL,
+  expires_at timestamptz NOT NULL,
+  consumed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS order_confirmations_user_idx ON order_confirmations(user_id);
 
 CREATE TABLE IF NOT EXISTS orders (
-  id UUID PRIMARY KEY,
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  restaurant_id TEXT NOT NULL REFERENCES restaurants(id),
-  restaurant_name_snapshot TEXT NOT NULL,
-  confirmation_id UUID NOT NULL UNIQUE REFERENCES order_confirmations(id),
-  delivery_address_line TEXT NOT NULL,
-  delivery_lat DOUBLE PRECISION NOT NULL,
-  delivery_lng DOUBLE PRECISION NOT NULL,
-  subtotal_paise INTEGER NOT NULL CHECK (subtotal_paise >= 0),
-  delivery_fee_paise INTEGER NOT NULL CHECK (delivery_fee_paise >= 0),
-  taxes_paise INTEGER NOT NULL CHECK (taxes_paise >= 0),
-  total_paise INTEGER NOT NULL CHECK (total_paise >= 0),
-  status_override TEXT CHECK (status_override IS NULL OR status_override = 'CANCELLED'),
-  cancel_reason TEXT,
-  cancelled_at TIMESTAMPTZ,
-  placed_at TIMESTAMPTZ NOT NULL,
-  accepted_at TIMESTAMPTZ NOT NULL,
-  preparing_at TIMESTAMPTZ NOT NULL,
-  out_for_delivery_at TIMESTAMPTZ NOT NULL,
-  delivered_at TIMESTAMPTZ NOT NULL,
-  eta_minutes INTEGER NOT NULL CHECK (eta_minutes >= 0)
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  restaurant_id text NOT NULL REFERENCES restaurants(id),
+  restaurant_name_snapshot text NOT NULL,
+  confirmation_id text NOT NULL UNIQUE REFERENCES order_confirmations(id),
+  subtotal_paise integer NOT NULL,
+  delivery_fee_paise integer NOT NULL,
+  taxes_paise integer NOT NULL,
+  total_paise integer NOT NULL,
+  delivery_address_line text NOT NULL,
+  delivery_lat double precision NOT NULL,
+  delivery_lng double precision NOT NULL,
+  eta_minutes integer NOT NULL,
+  placed_at timestamptz NOT NULL,
+  accepted_at timestamptz NOT NULL,
+  preparing_at timestamptz NOT NULL,
+  out_for_delivery_at timestamptz NOT NULL,
+  delivered_at timestamptz NOT NULL,
+  cancelled_at timestamptz,
+  cancel_reason text
 );
-CREATE INDEX IF NOT EXISTS orders_user_idx ON orders(user_id);
+
+CREATE INDEX IF NOT EXISTS orders_user_id_idx ON orders(user_id);
 
 CREATE TABLE IF NOT EXISTS order_items (
-  order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-  dish_id TEXT NOT NULL,
-  dish_name_snapshot TEXT NOT NULL,
-  veg_type_snapshot TEXT NOT NULL,
-  unit_price_paise INTEGER NOT NULL CHECK (unit_price_paise >= 0),
-  quantity INTEGER NOT NULL CHECK (quantity > 0),
-  line_total_paise INTEGER NOT NULL CHECK (line_total_paise >= 0),
-  PRIMARY KEY (order_id, dish_id)
+  id text PRIMARY KEY,
+  order_id text NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  dish_id text NOT NULL,
+  dish_name_snapshot text NOT NULL,
+  veg_type_snapshot text NOT NULL,
+  unit_price_paise integer NOT NULL,
+  quantity integer NOT NULL,
+  line_total_paise integer NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS genie_states (
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  conversation_id TEXT NOT NULL,
-  current_turn INTEGER NOT NULL DEFAULT 0,
-  pending_confirmation_id UUID,
-  pending_total_paise INTEGER,
-  pending_requires_high_value BOOLEAN,
-  pending_shown_at_turn INTEGER,
-  pending_first_confirm_at_turn INTEGER,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (user_id, conversation_id)
+  key text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conversation_id text NOT NULL,
+  current_turn integer NOT NULL DEFAULT 0,
+  last_preview_turn integer,
+  last_preview_confirmation_id text,
+  last_preview_cart_hash text,
+  last_preview_requires_high_value boolean NOT NULL DEFAULT false,
+  last_preview_total_paise integer,
+  first_confirm_at_turn integer,
+  last_cart_change_turn integer NOT NULL DEFAULT -1,
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE INDEX IF NOT EXISTS genie_states_user_id_idx ON genie_states(user_id);

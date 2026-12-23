@@ -1,43 +1,25 @@
-import type { NextFunction, Request, Response } from 'express';
-import { AppError } from '@twiggy/core';
+import type { RequestHandler } from 'express';
 
-export function createRateLimiter(options: {
-  maxRequests: number;
-  windowMs: number;
-  now?: () => number;
-}) {
-  const buckets = new Map<string, { count: number; resetAt: number }>();
-  const getNow = options.now ?? (() => Date.now());
+export function createRateLimiter(options: { maxRequests: number; windowMs: number }): RequestHandler {
+  const hits = new Map<string, number[]>();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const key = req.ip || req.socket.remoteAddress || 'unknown';
-    const current = getNow();
-    const existing = buckets.get(key);
+  return (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const prev = (hits.get(ip) ?? []).filter((ts) => ts > cutoff);
 
-    if (!existing || existing.resetAt <= current) {
-      buckets.set(key, { count: 1, resetAt: current + options.windowMs });
-      res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.maxRequests - 1)));
-      next();
+    if (prev.length >= options.maxRequests) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        message: 'Too many requests. Please slow down.',
+        suggestion: `Retry after ${Math.ceil(options.windowMs / 1000)} seconds.`,
+      });
       return;
     }
 
-    if (existing.count >= options.maxRequests) {
-      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - current) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSec));
-      res.setHeader('X-RateLimit-Remaining', '0');
-      next(
-        new AppError(
-          'RATE_LIMITED',
-          'Too many token requests. Please slow down.',
-          `Retry after ${retryAfterSec} second(s).`,
-          429,
-        ),
-      );
-      return;
-    }
-
-    existing.count += 1;
-    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.maxRequests - existing.count)));
+    prev.push(now);
+    hits.set(ip, prev);
     next();
   };
 }

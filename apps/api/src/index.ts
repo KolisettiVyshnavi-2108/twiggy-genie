@@ -3,7 +3,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// Load repo-root .env first, then allow optional apps/api/.env overrides
 dotenv.config({ path: path.resolve(__dirname, '..', '..', '..', '.env') });
 dotenv.config({ path: path.resolve(__dirname, '..', '.env'), override: true });
 
@@ -20,11 +19,11 @@ async function main() {
   await runMigrations(dbHandle);
 
   const repo = createDrizzleRepository(dbHandle.db);
-  const existingRestaurants = await repo.listRestaurants();
-  if (existingRestaurants.length === 0) {
+  const existing = await repo.listRestaurants();
+  if (existing.length === 0) {
     const seeded = await seedDatabase(dbHandle);
     console.log(
-      `Auto-seeded ${seeded.restaurantsCount} restaurants and ${seeded.dishesCount} dishes (${dbHandle.kind}).`,
+      `Auto-seeded ${seeded.restaurantsCount} restaurants, ${seeded.dishesCount} dishes, demo ${seeded.demoEmail} (${dbHandle.kind}).`,
     );
   }
 
@@ -36,7 +35,7 @@ async function main() {
 
   const port = Number(process.env.PORT ?? 4000);
   app.listen(port, () => {
-    console.log(`Twiggy Commerce API listening on http://localhost:${port} (db: ${dbHandle.kind})`);
+    console.log(`Twiggy Genie API listening on http://localhost:${port} (db: ${dbHandle.kind})`);
   });
 }
 

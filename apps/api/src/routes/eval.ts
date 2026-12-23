@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
-import { generateOpaqueToken, hashPassword, normalizeAllergenList } from '@twiggy/core';
+import { generateOpaqueToken, hashPassword, normalizeAllergenList, rupeesToPaise } from '@twiggy/core';
 import { CITY_DEFAULT_COORDS, EvalTokenInputSchema } from '@twiggy/shared';
 import type { AppContext } from '../context.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
@@ -13,8 +13,8 @@ export function createEvalRouter(ctx: AppContext): Router {
   });
 
   /**
-   * POST /api/eval/token
-   * Always mints a fresh isolated user + profile + bearer token. Rate limited.
+   * Required contract: POST /api/eval/token
+   * Creates a fresh isolated user with the requested profile and returns {"token": "..."}.
    */
   router.post('/token', rateLimiter, async (req, res, next) => {
     try {
@@ -23,7 +23,7 @@ export function createEvalRouter(ctx: AppContext): Router {
       const userId = randomUUID();
       const defaults = CITY_DEFAULT_COORDS[input.city];
       const budgetPaise =
-        input.budgetPaise ?? (input.budget !== undefined ? Math.round(input.budget * 100) : null);
+        input.budgetPaise ?? (input.budget !== undefined ? rupeesToPaise(input.budget) : null);
 
       const { user, profile } = await ctx.repo.createUserWithProfile(
         {

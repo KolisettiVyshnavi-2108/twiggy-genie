@@ -9,20 +9,21 @@ import {
 } from '@twiggy/core';
 import { CITY_DEFAULT_COORDS, LoginInputSchema, SignupInputSchema } from '@twiggy/shared';
 import type { AppContext } from '../context.js';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import { createAuthMiddleware, type AuthenticatedRequest } from '../middleware/auth.js';
 
 export function createAuthRouter(ctx: AppContext): Router {
   const router = Router();
+  const requireAuth = createAuthMiddleware(ctx);
 
   router.post('/signup', async (req, res, next) => {
     try {
       const input = SignupInputSchema.parse(req.body);
-      const existing = await ctx.repo.getUserByEmail(input.email);
+      const existing = await ctx.repo.findUserByEmail(input.email);
       if (existing) {
         throw new AppError(
           'CONFLICT',
           'An account with this email already exists.',
-          'Sign in instead or use a different email address.',
+          'Sign in with /api/auth/login or use another email.',
           409,
         );
       }
@@ -51,7 +52,7 @@ export function createAuthRouter(ctx: AppContext): Router {
         now,
       );
 
-      const { token, tokenHash } = generateOpaqueToken('tg');
+      const { token, tokenHash } = generateOpaqueToken('tgsess');
       const expiresAt = new Date(now.getTime() + ctx.config.sessionTokenTtlSeconds * 1000);
       await ctx.repo.createAuthToken({
         id: randomUUID(),
@@ -64,13 +65,9 @@ export function createAuthRouter(ctx: AppContext): Router {
 
       res.status(201).json({
         token,
+        tokenType: 'Bearer',
         expiresAt: expiresAt.toISOString(),
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          isEvalUser: user.isEvalUser,
-        },
+        user: { id: user.id, email: user.email, name: user.name },
         profile,
       });
     } catch (err) {
@@ -81,18 +78,18 @@ export function createAuthRouter(ctx: AppContext): Router {
   router.post('/login', async (req, res, next) => {
     try {
       const input = LoginInputSchema.parse(req.body);
-      const user = await ctx.repo.getUserByEmail(input.email);
+      const user = await ctx.repo.findUserByEmail(input.email);
       if (!user || !verifyPassword(input.password, user.passwordHash)) {
         throw new AppError(
           'UNAUTHORIZED',
           'Invalid email or password.',
-          'Double-check your credentials and try again.',
+          'Check your credentials or create an account via /api/auth/signup.',
           401,
         );
       }
 
       const now = ctx.clock.now();
-      const { token, tokenHash } = generateOpaqueToken('tg');
+      const { token, tokenHash } = generateOpaqueToken('tgsess');
       const expiresAt = new Date(now.getTime() + ctx.config.sessionTokenTtlSeconds * 1000);
       await ctx.repo.createAuthToken({
         id: randomUUID(),
@@ -102,17 +99,13 @@ export function createAuthRouter(ctx: AppContext): Router {
         expiresAt,
         revokedAt: null,
       });
-
       const profile = await ctx.repo.getProfile(user.id);
+
       res.json({
         token,
+        tokenType: 'Bearer',
         expiresAt: expiresAt.toISOString(),
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          isEvalUser: user.isEvalUser,
-        },
+        user: { id: user.id, email: user.email, name: user.name },
         profile,
       });
     } catch (err) {
@@ -120,29 +113,26 @@ export function createAuthRouter(ctx: AppContext): Router {
     }
   });
 
-  router.post('/logout', requireAuth(ctx), async (req: AuthenticatedRequest, res, next) => {
+  router.post('/logout', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
-      await ctx.repo.revokeAuthTokenByHash(req.auth!.tokenHash, ctx.clock.now());
+      await ctx.repo.revokeAuthToken(req.auth!.tokenHash, ctx.clock.now());
       res.json({ ok: true });
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/me', requireAuth(ctx), async (req: AuthenticatedRequest, res, next) => {
+  router.get('/me', requireAuth, async (req: AuthenticatedRequest, res, next) => {
     try {
-      const user = await ctx.repo.getUserById(req.auth!.userId);
-      const profile = await ctx.repo.getProfile(req.auth!.userId);
+      const [user, profile] = await Promise.all([
+        ctx.repo.findUserById(req.auth!.userId),
+        ctx.repo.getProfile(req.auth!.userId),
+      ]);
       if (!user || !profile) {
-        throw new AppError('NOT_FOUND', 'Account not found.', 'Sign in again.', 404);
+        throw new AppError('NOT_FOUND', 'User not found.', 'Sign in again.', 404);
       }
       res.json({
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          isEvalUser: user.isEvalUser,
-        },
+        user: { id: user.id, email: user.email, name: user.name },
         profile,
       });
     } catch (err) {

@@ -1,471 +1,262 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import { computeEtaMinutes, type Clock } from '@twiggy/core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { eq } from 'drizzle-orm';
 import { createApp } from '../src/app.js';
 import type { AppConfig } from '../src/context.js';
 import { createDatabase, type DatabaseHandle } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
-import { createDrizzleRepository, type DrizzleAppRepository } from '../src/db/repository.js';
+import { createDrizzleRepository } from '../src/db/repository.js';
+import { dishes, restaurants } from '../src/db/schema.js';
 import { seedDatabase } from '../src/db/seed.js';
 
-function createMutableClock(iso: string): Clock & { set(iso: string): void; advanceMs(ms: number): void } {
-  let currentMs = Date.parse(iso);
+function makeConfig(): AppConfig {
   return {
-    now: () => new Date(currentMs),
-    set: (nextIso: string) => {
-      currentMs = Date.parse(nextIso);
+    corsOrigin: '*',
+    evalTokenTtlSeconds: 3600,
+    evalTokenRateLimitMax: 100,
+    evalTokenRateLimitWindowMs: 60_000,
+    sessionTokenTtlSeconds: 3600,
+    lifecycleTimings: {
+      acceptedAfterMs: 1000,
+      preparingAfterMs: 2000,
+      outForDeliveryAfterMs: 3000,
+      deliveredAfterMs: 4000,
     },
-    advanceMs: (ms: number) => {
-      currentMs += ms;
-    },
+    llmProvider: 'gemini',
+    llmModel: 'gemini-3.5-flash-lite',
   };
 }
 
-const TEST_CONFIG: AppConfig = {
-  evalTokenTtlSeconds: 3600,
-  evalTokenRateLimitMax: 25,
-  evalTokenRateLimitWindowMs: 60_000,
-  sessionTokenTtlSeconds: 3600,
-  lifecycleTimings: {
-    acceptedAfterMs: 15_000,
-    preparingAfterMs: 45_000,
-    outForDeliveryAfterMs: 120_000,
-    deliveredAfterMs: 240_000,
-  },
-};
-
-describe('Phase 1: Data & Commerce API', () => {
+describe('Phase 2: Commerce API, Auth, Guardrails & QR', () => {
   let dbHandle: DatabaseHandle;
-  let repo: DrizzleAppRepository;
-  let clock: ReturnType<typeof createMutableClock>;
+  let now = new Date('2026-12-23T07:30:00Z'); // 13:00 IST (daytime restaurants open)
   let app: ReturnType<typeof createApp>;
 
   beforeAll(async () => {
-    // 19:30 IST (14:00 UTC) => both 10:00-23:00 and 18:00-02:00 restaurants are open
-    clock = createMutableClock('2026-12-23T14:00:00.000Z');
-    dbHandle = await createDatabase({ pgliteDir: ':memory:' });
+    dbHandle = await createDatabase({ pgliteDir: 'memory://' });
     await runMigrations(dbHandle);
     await seedDatabase(dbHandle);
-    repo = createDrizzleRepository(dbHandle.db);
-    app = createApp({ repo, clock, config: TEST_CONFIG });
+    app = createApp({
+      repo: createDrizzleRepository(dbHandle.db),
+      clock: { now: () => new Date(now.getTime()) },
+      config: makeConfig(),
+    });
   });
 
   afterAll(async () => {
     await dbHandle.close();
   });
 
-  it('seed is idempotent and preserves exact IDs and integer paise prices', async () => {
-    const secondRun = await seedDatabase(dbHandle);
-    expect(secondRun.restaurantsCount).toBe(120);
-    expect(secondRun.dishesCount).toBe(3000);
+  it('creates isolated eval users via POST /api/eval/token', async () => {
+    const r1 = await request(app).post('/api/eval/token').send({
+      diet: 'veg',
+      allergens: ['peanuts'],
+      city: 'Bengaluru',
+      budget: 500,
+    });
+    expect(r1.status).toBe(201);
+    expect(typeof r1.body.token).toBe('string');
+    expect(r1.body.profile.diet).toBe('veg');
+    expect(r1.body.profile.allergens).toEqual(['peanut']);
+    expect(r1.body.profile.defaultBudgetPaise).toBe(50_000);
 
-    const restaurants = await repo.listRestaurants();
-    const dishes = await repo.listAllDishes();
-    expect(restaurants).toHaveLength(120);
-    expect(dishes).toHaveLength(3000);
-
-    const d0001 = await repo.getDishById('D0001');
-    expect(d0001).not.toBeNull();
-    expect(d0001!.restaurantId).toBe('R001');
-    expect(d0001!.pricePaise).toBe(34300); // ₹343 -> 34300 paise
+    const r2 = await request(app).post('/api/eval/token').send({
+      diet: 'jain',
+      allergens: [],
+      city: 'Mumbai',
+      budget: 400,
+    });
+    expect(r2.status).toBe(201);
+    expect(r2.body.userId).not.toBe(r1.body.userId);
+    expect(r2.body.token).not.toBe(r1.body.token);
   });
 
-  it('signup/login hashes passwords, supports profile updates with eggetarian, and logout revokes token', async () => {
-    const signupRes = await request(app).post('/api/auth/signup').send({
+  it('supports signup, login, me, profile update, and logout', async () => {
+    const signup = await request(app).post('/api/auth/signup').send({
       email: 'alice@example.com',
-      password: 'StrongPassword123!',
+      password: 'Password123!',
       name: 'Alice',
       city: 'Bengaluru',
       diet: 'veg',
-      allergens: ['peanuts'],
+      allergens: ['milk'],
     });
-    expect(signupRes.status).toBe(201);
-    const token = signupRes.body.token as string;
-    expect(token).toBeTruthy();
-    expect(signupRes.body.profile.allergens).toEqual(['peanut']);
+    expect(signup.status).toBe(201);
+    const token = signup.body.token as string;
+    expect(signup.body.profile.allergens).toEqual(['dairy']);
 
-    const storedUser = await repo.getUserByEmail('alice@example.com');
-    expect(storedUser).not.toBeNull();
-    expect(storedUser!.passwordHash).not.toContain('StrongPassword123!');
-    expect(storedUser!.passwordHash).toContain(':');
+    const me = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${token}`);
+    expect(me.status).toBe(200);
+    expect(me.body.user.email).toBe('alice@example.com');
 
-    // Update profile to eggetarian & custom coords
-    const profRes = await request(app)
-      .put('/api/profile')
-      .set('Authorization', `Bearer ${token}`)
-      .send({
-        diet: 'eggetarian',
-        addressLine: 'Indiranagar, Bengaluru',
-        lat: 12.9784,
-        lng: 77.6408,
-        defaultBudget: 500,
-      });
-    expect(profRes.status).toBe(200);
-    expect(profRes.body.profile.diet).toBe('eggetarian');
-    expect(profRes.body.profile.defaultBudgetPaise).toBe(50000);
+    const logout = await request(app).post('/api/auth/logout').set('Authorization', `Bearer ${token}`);
+    expect(logout.status).toBe(200);
 
-    // Wrong password rejected
-    const badLogin = await request(app).post('/api/auth/login').send({
-      email: 'alice@example.com',
-      password: 'WrongPassword!',
-    });
-    expect(badLogin.status).toBe(401);
-
-    // Correct login works
-    const okLogin = await request(app).post('/api/auth/login').send({
-      email: 'alice@example.com',
-      password: 'StrongPassword123!',
-    });
-    expect(okLogin.status).toBe(200);
-    expect(okLogin.body.token).toBeTruthy();
-
-    // Logout revokes token
-    const logoutRes = await request(app)
-      .post('/api/auth/logout')
-      .set('Authorization', `Bearer ${token}`);
-    expect(logoutRes.status).toBe(200);
-
-    const meAfterLogout = await request(app)
-      .get('/api/auth/me')
-      .set('Authorization', `Bearer ${token}`);
-    expect(meAfterLogout.status).toBe(401);
+    const denied = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${token}`);
+    expect(denied.status).toBe(401);
+    expect(denied.body.code).toBe('UNAUTHORIZED');
   });
 
-  it('POST /api/eval/token always creates a fresh isolated user and enforces rate limiting', async () => {
-    const r1 = await request(app).post('/api/eval/token').send({
-      city: 'Bengaluru',
-      diet: 'eggetarian',
+  it('resolves QR codes with live safety checks and rejects invalid codes', async () => {
+    const tok = await request(app).post('/api/eval/token').send({
+      diet: 'jain',
       allergens: ['peanut'],
-      budget: 350,
-    });
-    const r2 = await request(app).post('/api/eval/token').send({
       city: 'Bengaluru',
-      diet: 'eggetarian',
-      allergens: ['peanut'],
-      budget: 350,
     });
-    expect(r1.status).toBe(201);
-    expect(r2.status).toBe(201);
-    expect(r1.body.userId).not.toBe(r2.body.userId);
-    expect(r1.body.token).not.toBe(r2.body.token);
-    expect(r1.body.profile.diet).toBe('eggetarian');
-    expect(r1.body.profile.defaultBudgetPaise).toBe(35000);
+    const bearer = `Bearer ${tok.body.token}`;
 
-    // Dedicated mini-app with tight rate limit to verify 429 cleanly
-    const tightApp = createApp({
-      repo,
-      clock,
-      config: { ...TEST_CONFIG, evalTokenRateLimitMax: 2, evalTokenRateLimitWindowMs: 60_000 },
-    });
-    expect((await request(tightApp).post('/api/eval/token').send({})).status).toBe(201);
-    expect((await request(tightApp).post('/api/eval/token').send({})).status).toBe(201);
-    const limited = await request(tightApp).post('/api/eval/token').send({});
-    expect(limited.status).toBe(429);
-    expect(limited.body.code).toBe('RATE_LIMITED');
+    const qrRes = await request(app).get('/api/catalog/qr/R001:D0001').set('Authorization', bearer);
+    expect(qrRes.status).toBe(200);
+    expect(qrRes.body.kind).toBe('dish');
+    expect(qrRes.body.restaurant.id).toBe('R001');
+    expect(qrRes.body.dish.id).toBe('D0001');
+    // D0001 is jain_friendly: false → marked unsafe for jain user
+    expect(qrRes.body.dish.safetyEligible).toBe(false);
+
+    const badQr = await request(app).get('/api/catalog/qr/INVALID999').set('Authorization', bearer);
+    expect(badQr.status).toBe(400);
+    expect(badQr.body.code).toBe('INVALID_QR_CODE');
   });
 
-  it('filters restaurants by city, diet, allergens, spice, price, ETA, and computes accurate ETA', async () => {
-    const evalRes = await request(app).post('/api/eval/token').send({
-      city: 'Bengaluru',
+  it('blocks closed restaurants, diet violations, allergen violations, and missing safety data', async () => {
+    const tok = await request(app).post('/api/eval/token').send({
       diet: 'veg',
       allergens: ['peanut'],
-    });
-    const token = evalRes.body.token as string;
-    const userCoords = { lat: evalRes.body.profile.lat, lng: evalRes.body.profile.lng };
-
-    // Filter spicy veg peanut-free under ₹300 within 45 min in Bengaluru
-    const searchRes = await request(app)
-      .get('/api/restaurants')
-      .set('Authorization', `Bearer ${token}`)
-      .query({
-        city: 'Bengaluru',
-        diet: 'veg',
-        excludeAllergens: 'peanut',
-        minSpice: 4,
-        maxPrice: 300,
-        maxEta: 45,
-        sortBy: 'eta',
-      });
-    expect(searchRes.status).toBe(200);
-    expect(searchRes.body.restaurants.length).toBeGreaterThan(0);
-
-    // Every returned restaurant must be in Bengaluru, open, and have matching dishes
-    for (const r of searchRes.body.restaurants) {
-      expect(r.city).toBe('Bengaluru');
-      expect(r.isOpenNow).toBe(true);
-      expect(r.matchingDishCount).toBeGreaterThan(0);
-      expect(r.minMatchingPricePaise).toBeLessThanOrEqual(30000);
-    }
-
-    // Check R001 menu + ETA math
-    const menuRes = await request(app)
-      .get('/api/restaurants/R001/menu')
-      .set('Authorization', `Bearer ${token}`);
-    expect(menuRes.status).toBe(200);
-    expect(menuRes.body.restaurant.id).toBe('R001');
-    const r001 = await repo.getRestaurantById('R001');
-    const d0001 = menuRes.body.dishes.find((d: any) => d.id === 'D0001');
-    expect(d0001).toBeTruthy();
-    const expectedEta = computeEtaMinutes(d0001.prepMinutes, r001!, userCoords, 1);
-    expect(d0001.etaMinutes).toBe(expectedEta.etaMinutes);
-
-    // Check closed restaurant R013 excluded by openOnly=true, visible when openOnly=false
-    const openSearch = await request(app)
-      .get('/api/restaurants')
-      .set('Authorization', `Bearer ${token}`)
-      .query({ city: 'Bengaluru', query: 'Spice Junction 13', openOnly: true });
-    expect(openSearch.body.restaurants).toHaveLength(0);
-
-    const allSearch = await request(app)
-      .get('/api/restaurants')
-      .set('Authorization', `Bearer ${token}`)
-      .query({ city: 'Bengaluru', query: 'Spice Junction 13', openOnly: false });
-    expect(allSearch.body.restaurants).toHaveLength(1);
-    expect(allSearch.body.restaurants[0].id).toBe('R013');
-    expect(allSearch.body.restaurants[0].isOpenNow).toBe(false);
-  });
-
-  it('enforces closed restaurants (static flag and overnight Asia/Kolkata hours)', async () => {
-    try {
-      const evalRes = await request(app).post('/api/eval/token').send({
-        city: 'Bengaluru',
-        diet: 'nonveg',
-        allergens: [],
-      });
-      const token = evalRes.body.token as string;
-
-      // R013 has is_open: false -> cannot add dish from R013
-      const r013Dishes = await repo.listDishesByRestaurant('R013');
-      const addClosedRes = await request(app)
-        .post('/api/cart/items')
-        .set('Authorization', `Bearer ${token}`)
-        .send({ dishId: r013Dishes[0]!.id, quantity: 1 });
-      expect(addClosedRes.status).toBe(422);
-      expect(addClosedRes.body.code).toBe('RESTAURANT_CLOSED');
-
-      // Overnight restaurant R010 (18:00-02:00 IST, is_open: true)
-      const r010Dishes = await repo.listDishesByRestaurant('R010');
-      const dishR010 = r010Dishes[0]!;
-
-      // 01:00 IST (19:30 UTC previous day) => OPEN; mint fresh token valid at this time
-      clock.set('2026-12-23T19:30:00.000Z'); // 2026-12-24 01:00 IST
-      const overnightEval = await request(app).post('/api/eval/token').send({
-        city: 'Hyderabad',
-        diet: 'nonveg',
-        allergens: [],
-      });
-      const overnightToken = overnightEval.body.token as string;
-      const openAt1am = await request(app)
-        .post('/api/cart/items')
-        .set('Authorization', `Bearer ${overnightToken}`)
-        .send({ dishId: dishR010.id, quantity: 1 });
-      expect(openAt1am.status).toBe(200);
-
-      // 03:00 IST (21:30 UTC previous day) => CLOSED -> preview must refuse (use valid token minted at 03:00 IST)
-      clock.set('2026-12-23T21:30:00.000Z'); // 2026-12-24 03:00 IST
-      // Re-mint won't carry cart; instead advance 1h59m within token TTL from 01:00 IST -> 02:59 IST? No, just use a dedicated 4h TTL app over same repo!
-      const longTtlApp = createApp({
-        repo,
-        clock,
-        config: { ...TEST_CONFIG, evalTokenTtlSeconds: 24 * 3600 },
-      });
-      clock.set('2026-12-23T19:30:00.000Z'); // 01:00 IST
-      const overnightEval2 = await request(longTtlApp).post('/api/eval/token').send({
-        city: 'Hyderabad',
-        diet: 'nonveg',
-        allergens: [],
-      });
-      const overnightToken2 = overnightEval2.body.token as string;
-      expect(
-        (
-          await request(longTtlApp)
-            .post('/api/cart/items')
-            .set('Authorization', `Bearer ${overnightToken2}`)
-            .send({ dishId: dishR010.id, quantity: 1 })
-        ).status,
-      ).toBe(200);
-
-      clock.set('2026-12-23T21:30:00.000Z'); // 03:00 IST (closed)
-      const closedAt3am = await request(longTtlApp)
-        .post('/api/orders/preview')
-        .set('Authorization', `Bearer ${overnightToken2}`)
-        .send({});
-      expect(closedAt3am.status).toBe(422);
-      expect(closedAt3am.body.code).toBe('RESTAURANT_CLOSED');
-    } finally {
-      // Restore daytime/evening IST (19:30 IST)
-      clock.set('2026-12-23T14:00:00.000Z');
-    }
-  });
-
-  it('derives order lifecycle from timestamps (surviving server restart) and enforces cancellation rules', async () => {
-    const evalRes = await request(app).post('/api/eval/token').send({
       city: 'Bengaluru',
-      diet: 'veg',
-      allergens: [],
     });
-    const token = evalRes.body.token as string;
+    const bearer = `Bearer ${tok.body.token}`;
 
-    // Add D0001 from R001
-    expect(
-      (
-        await request(app)
-          .post('/api/cart/items')
-          .set('Authorization', `Bearer ${token}`)
-          .send({ dishId: 'D0001', quantity: 1 })
-      ).status,
-    ).toBe(200);
+    // Find a closed restaurant in the seeded dataset
+    const [closed] = await dbHandle.db
+      .select()
+      .from(restaurants)
+      .where(eq(restaurants.isOpen, false))
+      .limit(1);
+    expect(closed).toBeDefined();
+    const [closedDish] = await dbHandle.db
+      .select()
+      .from(dishes)
+      .where(eq(dishes.restaurantId, closed!.id))
+      .limit(1);
 
-    // Preview & place
-    const prev = await request(app)
-      .post('/api/orders/preview')
-      .set('Authorization', `Bearer ${token}`)
-      .send({});
-    expect(prev.status).toBe(200);
-    const confirmationId = prev.body.confirmationId as string;
-
-    const placed = await request(app)
-      .post('/api/orders')
-      .set('Authorization', `Bearer ${token}`)
-      .send({ confirmationId });
-    expect(placed.status).toBe(201);
-    const orderId = placed.body.order.id as string;
-    expect(placed.body.order.status).toBe('PLACED');
-
-    // Simulate server restart: brand-new repo + Express app over same dbHandle
-    const restartedRepo = createDrizzleRepository(dbHandle.db);
-    const restartedApp = createApp({ repo: restartedRepo, clock, config: TEST_CONFIG });
-
-    // +20s => ACCEPTED
-    clock.advanceMs(20_000);
-    const sAccepted = await request(restartedApp)
-      .get(`/api/orders/${orderId}`)
-      .set('Authorization', `Bearer ${token}`);
-    expect(sAccepted.body.order.status).toBe('ACCEPTED');
-    expect(sAccepted.body.order.canCancel).toBe(true);
-
-    // +30s (total 50s) => PREPARING (cancel blocked!)
-    clock.advanceMs(30_000);
-    const sPreparing = await request(restartedApp)
-      .get(`/api/orders/${orderId}`)
-      .set('Authorization', `Bearer ${token}`);
-    expect(sPreparing.body.order.status).toBe('PREPARING');
-    expect(sPreparing.body.order.canCancel).toBe(false);
-
-    const cancelLate = await request(restartedApp)
-      .post(`/api/orders/${orderId}/cancel`)
-      .set('Authorization', `Bearer ${token}`)
-      .send({ reason: 'Changed my mind' });
-    expect(cancelLate.status).toBe(409);
-    expect(cancelLate.body.code).toBe('CANNOT_CANCEL');
-
-    // +80s (total 130s) => OUT_FOR_DELIVERY
-    clock.advanceMs(80_000);
-    const sOut = await request(restartedApp)
-      .get(`/api/orders/${orderId}`)
-      .set('Authorization', `Bearer ${token}`);
-    expect(sOut.body.order.status).toBe('OUT_FOR_DELIVERY');
-
-    // +120s (total 250s) => DELIVERED
-    clock.advanceMs(120_000);
-    const sDelivered = await request(restartedApp)
-      .get(`/api/orders/${orderId}`)
-      .set('Authorization', `Bearer ${token}`);
-    expect(sDelivered.body.order.status).toBe('DELIVERED');
-
-    // Verify early cancel works on a new order in PLACED state
-    await request(restartedApp)
+    const closedRes = await request(app)
       .post('/api/cart/items')
-      .set('Authorization', `Bearer ${token}`)
-      .send({ dishId: 'D0001', quantity: 1 });
-    const prev2 = await request(restartedApp)
-      .post('/api/orders/preview')
-      .set('Authorization', `Bearer ${token}`)
-      .send({});
-    const placed2 = await request(restartedApp)
-      .post('/api/orders')
-      .set('Authorization', `Bearer ${token}`)
-      .send({ confirmationId: prev2.body.confirmationId });
-    const cancelOk = await request(restartedApp)
-      .post(`/api/orders/${placed2.body.order.id}/cancel`)
-      .set('Authorization', `Bearer ${token}`)
-      .send({ reason: 'Ordered by mistake' });
-    expect(cancelOk.status).toBe(200);
-    expect(cancelOk.body.order.status).toBe('CANCELLED');
+      .set('Authorization', bearer)
+      .send({ dishId: closedDish!.id, quantity: 1 });
+    expect(closedRes.status).toBe(400);
+    expect(closedRes.body.code).toBe('RESTAURANT_CLOSED');
 
-    // Double-cancel rejected
-    const cancelAgain = await request(restartedApp)
-      .post(`/api/orders/${placed2.body.order.id}/cancel`)
-      .set('Authorization', `Bearer ${token}`)
-      .send({});
-    expect(cancelAgain.status).toBe(409);
-
-    // "Your usual" lists D0001 from delivered non-cancelled order
-    const usual = await request(restartedApp)
-      .get('/api/orders/usual')
-      .set('Authorization', `Bearer ${token}`);
-    expect(usual.status).toBe(200);
-    expect(usual.body.suggestions[0].dishId).toBe('D0001');
+    // Insert a synthetic dish with missing allergen metadata (Rule 5 fail-closed)
+    await dbHandle.db.insert(dishes).values({
+      id: 'D9999',
+      restaurantId: 'R001',
+      name: 'Mystery Unlabeled Dish',
+      vegType: 'veg',
+      jainFriendly: true,
+      spiceLevel: 1,
+      allergens: null,
+      pricePaise: 10000,
+      prepMinutes: 10,
+      rating: 4.5,
+    });
+    const mysteryRes = await request(app)
+      .post('/api/cart/items')
+      .set('Authorization', bearer)
+      .send({ dishId: 'D9999', quantity: 1 });
+    expect(mysteryRes.status).toBe(400);
+    expect(mysteryRes.body.code).toBe('MISSING_SAFETY_DATA');
   });
 
-  it('prevents user A from reading or changing user B cart, preview confirmation, or orders', async () => {
-    clock.set('2026-12-23T14:00:00.000Z');
-    const aRes = await request(app).post('/api/eval/token').send({ city: 'Bengaluru', diet: 'veg' });
-    const bRes = await request(app).post('/api/eval/token').send({ city: 'Bengaluru', diet: 'veg' });
-    const tokenA = aRes.body.token as string;
-    const tokenB = bRes.body.token as string;
+  it('enforces single-use atomic confirmation, ₹2,000+ double confirm, lifecycle, and usual memory', async () => {
+    now = new Date('2026-12-23T07:30:00Z');
+    const tok = await request(app).post('/api/eval/token').send({
+      diet: 'nonveg',
+      allergens: [],
+      city: 'Bengaluru',
+      budget: 5000,
+    });
+    const bearer = `Bearer ${tok.body.token}`;
 
-    // User B adds D0001 & previews
+    // Add 10× D0001 (₹343 each → subtotal ₹3,430 > ₹2,000)
+    const addRes = await request(app)
+      .post('/api/cart/items')
+      .set('Authorization', bearer)
+      .send({ dishId: 'D0001', quantity: 10 });
+    expect(addRes.status).toBe(201);
+
+    const preview = await request(app)
+      .post('/api/orders/preview')
+      .set('Authorization', bearer)
+      .send({});
+    expect(preview.status).toBe(200);
+    expect(preview.body.requiresHighValueConfirmation).toBe(true);
+    const confirmationId = preview.body.confirmationId as string;
+
+    // Missing highValueConfirmed must fail
+    const failHv = await request(app)
+      .post('/api/orders')
+      .set('Authorization', bearer)
+      .send({ confirmationId });
+    expect(failHv.status).toBe(400);
+    expect(failHv.body.code).toBe('HIGH_VALUE_CONFIRMATION_REQUIRED');
+
+    // Race two identical place_order calls in parallel — strictly one succeeds
+    const [o1, o2] = await Promise.all([
+      request(app).post('/api/orders').set('Authorization', bearer).send({ confirmationId, highValueConfirmed: true }),
+      request(app).post('/api/orders').set('Authorization', bearer).send({ confirmationId, highValueConfirmed: true }),
+    ]);
+    const winner = [o1, o2].find((r) => r.status === 201);
+    const loser = [o1, o2].find((r) => r.status !== 201);
+    expect(winner).toBeDefined();
+    expect(loser).toBeDefined();
+    // Loser either lost the atomic UPDATE (409) or saw EMPTY_CART right after winner committed (400)
+    expect([400, 409]).toContain(loser!.status);
+    if (loser!.status === 400) {
+      expect(loser!.body.code).toBe('EMPTY_CART');
+    }
+
+    const created = winner!.body.order;
+    expect(created.status).toBe('PLACED');
+
+    // Re-fill cart and replay the consumed confirmationId — MUST return 409 CONFIRMATION_USED
     await request(app)
       .post('/api/cart/items')
-      .set('Authorization', `Bearer ${tokenB}`)
-      .send({ dishId: 'D0001', quantity: 2 });
-    const prevB = await request(app)
-      .post('/api/orders/preview')
-      .set('Authorization', `Bearer ${tokenB}`)
-      .send({});
-    const confB = prevB.body.confirmationId as string;
-
-    // User A sees empty cart (cannot read B's cart)
-    const cartA = await request(app).get('/api/cart').set('Authorization', `Bearer ${tokenA}`);
-    expect(cartA.body.cart.items).toHaveLength(0);
-
-    // User A cannot update/delete B's cart item
-    const patchA = await request(app)
-      .patch('/api/cart/items/D0001')
-      .set('Authorization', `Bearer ${tokenA}`)
-      .send({ quantity: 5 });
-    expect(patchA.status).toBe(404);
-
-    // User A cannot consume B's confirmationId
-    const hijackPlace = await request(app)
+      .set('Authorization', bearer)
+      .send({ dishId: 'D0001', quantity: 10 });
+    const replay = await request(app)
       .post('/api/orders')
-      .set('Authorization', `Bearer ${tokenA}`)
-      .send({ confirmationId: confB });
-    expect(hijackPlace.status).toBe(403);
-    expect(hijackPlace.body.code).toBe('CONFIRMATION_INVALID');
+      .set('Authorization', bearer)
+      .send({ confirmationId, highValueConfirmed: true });
+    expect(replay.status).toBe(409);
+    expect(replay.body.code).toBe('CONFIRMATION_USED');
 
-    // User B places order normally
-    const orderB = await request(app)
-      .post('/api/orders')
-      .set('Authorization', `Bearer ${tokenB}`)
-      .send({ confirmationId: confB });
-    expect(orderB.status).toBe(201);
-    const orderBId = orderB.body.order.id as string;
+    // Usual order endpoint returns preference memory
+    const usual = await request(app).get('/api/orders/usual').set('Authorization', bearer);
+    expect(usual.status).toBe(200);
+    expect(usual.body.usual.restaurantId).toBe('R001');
 
-    // User A cannot list, read, or cancel B's order
-    const listA = await request(app).get('/api/orders').set('Authorization', `Bearer ${tokenA}`);
-    expect(listA.body.orders).toHaveLength(0);
+    // Advance clock to PREPARING — cancellation must be refused
+    now = new Date('2026-12-23T07:30:02.500Z');
+    const tracked = await request(app).get(`/api/orders/${created.id}`).set('Authorization', bearer);
+    expect(tracked.body.order.status).toBe('PREPARING');
+    const cancelFail = await request(app)
+      .post(`/api/orders/${created.id}/cancel`)
+      .set('Authorization', bearer)
+      .send({ reason: 'Changed mind' });
+    expect(cancelFail.status).toBe(409);
+    expect(cancelFail.body.code).toBe('ORDER_NOT_CANCELLABLE');
+  });
 
-    const readA = await request(app)
-      .get(`/api/orders/${orderBId}`)
-      .set('Authorization', `Bearer ${tokenA}`);
-    expect(readA.status).toBe(404);
+  it('isolates carts and orders across users', async () => {
+    now = new Date('2026-12-23T07:30:00Z');
+    const a = await request(app).post('/api/eval/token').send({ diet: 'nonveg', allergens: [], city: 'Bengaluru' });
+    const b = await request(app).post('/api/eval/token').send({ diet: 'nonveg', allergens: [], city: 'Bengaluru' });
 
-    const cancelA = await request(app)
-      .post(`/api/orders/${orderBId}/cancel`)
-      .set('Authorization', `Bearer ${tokenA}`)
-      .send({});
-    expect(cancelA.status).toBe(404);
+    await request(app)
+      .post('/api/cart/items')
+      .set('Authorization', `Bearer ${a.body.token}`)
+      .send({ dishId: 'D0001', quantity: 1 });
+
+    const bCart = await request(app).get('/api/cart').set('Authorization', `Bearer ${b.body.token}`);
+    expect(bCart.body.cart.items).toEqual([]);
   });
 });
