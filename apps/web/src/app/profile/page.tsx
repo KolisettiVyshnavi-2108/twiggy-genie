@@ -1,25 +1,27 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { ArrowLeft, CheckCircle2, Save } from 'lucide-react';
-import { CITIES, DIET_VALUES, KNOWN_ALLERGENS } from '@twiggy/shared';
-import { apiFetch, getStoredToken, type ProfileDTO } from '@/lib/api';
+import Link from 'next/link';
+import { ArrowLeft, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { CITIES, DIET_VALUES } from '@twiggy/shared';
+import { apiFetch, getStoredToken, type ProfileData } from '@/lib/api';
+
+const COMMON_ALLERGENS = ['peanut', 'tree_nut', 'dairy', 'gluten', 'soy', 'egg', 'shellfish'];
 
 export default function ProfilePage() {
   const router = useRouter();
-  const [name, setName] = useState('');
-  const [city, setCity] = useState('Bengaluru');
-  const [addressLine, setAddressLine] = useState('');
-  const [lat, setLat] = useState('');
-  const [lng, setLng] = useState('');
-  const [diet, setDiet] = useState<ProfileDTO['diet']>('veg');
-  const [allergens, setAllergens] = useState<string[]>([]);
-  const [defaultBudget, setDefaultBudget] = useState('');
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [city, setCity] = useState<string>('Bengaluru');
+  const [addressLine, setAddressLine] = useState('');
+  const [diet, setDiet] = useState<ProfileData['diet']>('veg');
+  const [allergens, setAllergens] = useState<string[]>([]);
+  const [customAllergen, setCustomAllergen] = useState('');
+  const [budgetRupees, setBudgetRupees] = useState('');
 
   useEffect(() => {
     const token = getStoredToken();
@@ -27,26 +29,32 @@ export default function ProfilePage() {
       router.replace('/login');
       return;
     }
-    apiFetch<{ user: { name: string }; profile: ProfileDTO }>('/api/auth/me')
-      .then((res) => {
-        setName(res.user.name);
-        setCity(res.profile.city);
-        setAddressLine(res.profile.addressLine);
-        setLat(String(res.profile.lat));
-        setLng(String(res.profile.lng));
-        setDiet(res.profile.diet);
-        setAllergens(res.profile.allergens);
-        setDefaultBudget(
-          res.profile.defaultBudgetPaise ? String(res.profile.defaultBudgetPaise / 100) : '',
+    apiFetch<{ profile: ProfileData }>('/api/profile')
+      .then(({ profile }) => {
+        setCity(profile.city);
+        setAddressLine(profile.addressLine);
+        setDiet(profile.diet);
+        setAllergens(profile.allergens);
+        setBudgetRupees(
+          profile.defaultBudgetPaise !== null ? String(profile.defaultBudgetPaise / 100) : '',
         );
       })
-      .catch(() => router.replace('/login'));
+      .catch(() => router.replace('/login'))
+      .finally(() => setLoading(false));
   }, [router]);
 
-  const toggleAllergen = (a: string) => {
+  function toggleAllergen(a: string) {
     setSaved(false);
     setAllergens((prev) => (prev.includes(a) ? prev.filter((x) => x !== a) : [...prev, a]));
-  };
+  }
+
+  function addCustomAllergen() {
+    const v = customAllergen.trim().toLowerCase();
+    if (!v) return;
+    if (!allergens.includes(v)) setAllergens((prev) => [...prev, v]);
+    setCustomAllergen('');
+    setSaved(false);
+  }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -54,59 +62,72 @@ export default function ProfilePage() {
     setSaved(false);
     setError(null);
     try {
-      await apiFetch('/api/profile', {
-        method: 'PUT',
+      const budgetVal = budgetRupees.trim() ? Number(budgetRupees) : null;
+      const { profile } = await apiFetch<{ profile: ProfileData }>('/api/profile', {
+        method: 'PATCH',
         body: JSON.stringify({
-          name: name.trim() || undefined,
           city,
-          addressLine: addressLine.trim(),
-          lat: Number(lat),
-          lng: Number(lng),
+          addressLine: addressLine.trim() || undefined,
           diet,
           allergens,
-          defaultBudget: defaultBudget.trim() ? Number(defaultBudget) : null,
+          defaultBudgetPaise: budgetVal && budgetVal > 0 ? Math.round(budgetVal * 100) : null,
         }),
       });
+      setAllergens(profile.allergens);
+      setAddressLine(profile.addressLine);
       setSaved(true);
-    } catch (err: any) {
-      setError(err.message || 'Could not update profile.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save profile.');
     } finally {
       setSaving(false);
     }
   }
 
+  if (loading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center text-sm text-[#64615b]">
+        Loading profile…
+      </div>
+    );
+  }
+
   return (
-    <main className="mx-auto max-w-2xl px-4 py-8">
-      <div className="mb-6 flex items-center gap-3">
+    <div className="mx-auto max-w-2xl px-4 py-8">
+      <div className="mb-6 flex items-center justify-between">
         <Link
           href="/"
-          className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[#e7e0d6] bg-white px-3 py-2 text-xs font-bold text-[#18181b] hover:bg-[#f3efe9]"
         >
-          <ArrowLeft className="h-3.5 w-3.5" /> Back to Genie
+          <ArrowLeft className="h-3.5 w-3.5" />
+          Back to Genie
         </Link>
-        <h1 className="text-xl font-bold text-zinc-900">Profile &amp; Safety Preferences</h1>
+        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#15803d]">
+          <ShieldCheck className="h-4 w-4" />
+          Enforced on every MCP tool call
+        </div>
       </div>
 
       <form
         onSubmit={handleSave}
-        className="space-y-5 rounded-2xl border border-zinc-200 bg-white p-6 shadow-sm"
+        className="space-y-5 rounded-3xl border border-[#e7e0d6] bg-white p-6 shadow-sm"
       >
+        <div>
+          <h1 className="text-xl font-extrabold text-[#18181b]">Safety & Delivery Profile</h1>
+          <p className="mt-1 text-xs text-[#64615b]">
+            Updating your address, diet, or allergens invalidates any pending order confirmation ID automatically.
+          </p>
+        </div>
+
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-700">Name</label>
-            <input
-              type="text"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm outline-none focus:border-orange-500"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-700">City</label>
+            <label className="mb-1 block text-xs font-bold text-[#524f49]">City</label>
             <select
               value={city}
-              onChange={(e) => setCity(e.target.value)}
-              className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-orange-500"
+              onChange={(e) => {
+                setCity(e.target.value);
+                setSaved(false);
+              }}
+              className="w-full rounded-xl border border-[#e7e0d6] bg-[#faf8f5] px-3 py-2.5 text-sm outline-none focus:border-[#ea580c]"
             >
               {CITIES.map((c) => (
                 <option key={c} value={c}>
@@ -115,51 +136,15 @@ export default function ProfilePage() {
               ))}
             </select>
           </div>
-        </div>
-
-        <div>
-          <label className="mb-1 block text-xs font-medium text-zinc-700">Delivery address</label>
-          <input
-            type="text"
-            required
-            value={addressLine}
-            onChange={(e) => setAddressLine(e.target.value)}
-            className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm outline-none focus:border-orange-500"
-          />
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-700">Latitude</label>
-            <input
-              type="number"
-              step="any"
-              required
-              value={lat}
-              onChange={(e) => setLat(e.target.value)}
-              className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm outline-none focus:border-orange-500"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-700">Longitude</label>
-            <input
-              type="number"
-              step="any"
-              required
-              value={lng}
-              onChange={(e) => setLng(e.target.value)}
-              className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm outline-none focus:border-orange-500"
-            />
-          </div>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-700">Diet</label>
+            <label className="mb-1 block text-xs font-bold text-[#524f49]">Diet</label>
             <select
               value={diet}
-              onChange={(e) => setDiet(e.target.value as ProfileDTO['diet'])}
-              className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-sm capitalize outline-none focus:border-orange-500"
+              onChange={(e) => {
+                setDiet(e.target.value as ProfileData['diet']);
+                setSaved(false);
+              }}
+              className="w-full rounded-xl border border-[#e7e0d6] bg-[#faf8f5] px-3 py-2.5 text-sm outline-none focus:border-[#ea580c]"
             >
               {DIET_VALUES.map((d) => (
                 <option key={d} value={d}>
@@ -168,38 +153,53 @@ export default function ProfilePage() {
               ))}
             </select>
           </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-zinc-700">
-              Default budget (₹, optional)
-            </label>
-            <input
-              type="number"
-              min={1}
-              step={1}
-              value={defaultBudget}
-              onChange={(e) => setDefaultBudget(e.target.value)}
-              placeholder="e.g., 400"
-              className="w-full rounded-xl border border-zinc-200 px-3 py-2 text-sm outline-none focus:border-orange-500"
-            />
-          </div>
         </div>
 
         <div>
-          <label className="mb-2 block text-xs font-medium text-zinc-700">
-            Blocked allergens (strictly enforced in add_to_cart, preview_order &amp; place_order)
+          <label className="mb-1 block text-xs font-bold text-[#524f49]">Delivery Address</label>
+          <input
+            value={addressLine}
+            onChange={(e) => {
+              setAddressLine(e.target.value);
+              setSaved(false);
+            }}
+            className="w-full rounded-xl border border-[#e7e0d6] bg-[#faf8f5] px-3.5 py-2.5 text-sm outline-none focus:border-[#ea580c] focus:bg-white"
+          />
+        </div>
+
+        <div>
+          <label className="mb-1 block text-xs font-bold text-[#524f49]">
+            Default Budget Cap (₹, optional)
           </label>
-          <div className="flex flex-wrap gap-2">
-            {KNOWN_ALLERGENS.map((a) => {
+          <input
+            type="number"
+            min="1"
+            value={budgetRupees}
+            onChange={(e) => {
+              setBudgetRupees(e.target.value);
+              setSaved(false);
+            }}
+            placeholder="No default cap"
+            className="w-full rounded-xl border border-[#e7e0d6] bg-[#faf8f5] px-3.5 py-2.5 text-sm outline-none focus:border-[#ea580c] focus:bg-white"
+          />
+        </div>
+
+        <div>
+          <label className="mb-1.5 block text-xs font-bold text-[#524f49]">
+            Blocked Allergens (normalized incl. Hinglish aliases like moongfali, kaju, doodh)
+          </label>
+          <div className="flex flex-wrap gap-1.5">
+            {[...new Set([...COMMON_ALLERGENS, ...allergens])].map((a) => {
               const active = allergens.includes(a);
               return (
                 <button
                   key={a}
                   type="button"
                   onClick={() => toggleAllergen(a)}
-                  className={`rounded-full border px-3 py-1.5 text-xs font-medium transition ${
+                  className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${
                     active
-                      ? 'border-rose-300 bg-rose-50 text-rose-700'
-                      : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
+                      ? 'border-[#dc2626] bg-[#fef2f2] text-[#dc2626]'
+                      : 'border-[#e7e0d6] bg-[#faf8f5] text-[#524f49]'
                   }`}
                 >
                   {a.replace('_', ' ')}
@@ -207,28 +207,43 @@ export default function ProfilePage() {
               );
             })}
           </div>
+          <div className="mt-3 flex gap-2">
+            <input
+              value={customAllergen}
+              onChange={(e) => setCustomAllergen(e.target.value)}
+              placeholder="Add allergen (e.g., cashews, prawns)"
+              className="flex-1 rounded-xl border border-[#e7e0d6] bg-[#faf8f5] px-3 py-2 text-xs outline-none focus:border-[#ea580c]"
+            />
+            <button
+              type="button"
+              onClick={addCustomAllergen}
+              className="rounded-xl border border-[#e7e0d6] px-3.5 py-2 text-xs font-bold text-[#18181b] hover:bg-[#f3efe9]"
+            >
+              Add
+            </button>
+          </div>
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+          <div className="rounded-xl border border-[#fecaca] bg-[#fef2f2] p-3 text-xs text-[#dc2626]">
             {error}
           </div>
         )}
         {saved && (
-          <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
-            <CheckCircle2 className="h-4 w-4" /> Profile saved. Any pending order preview must be
-            re-confirmed.
+          <div className="flex items-center gap-2 rounded-xl border border-[#bbf7d0] bg-[#ecfdf3] p-3 text-xs font-semibold text-[#15803d]">
+            <CheckCircle2 className="h-4 w-4" />
+            Profile saved! Guardrails are active immediately.
           </div>
         )}
 
         <button
           type="submit"
           disabled={saving}
-          className="inline-flex items-center gap-2 rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-orange-700 disabled:opacity-50"
+          className="w-full rounded-xl bg-[#ea580c] py-2.5 text-sm font-bold text-white shadow-sm hover:bg-[#c2410c] disabled:opacity-50"
         >
-          <Save className="h-4 w-4" /> {saving ? 'Saving...' : 'Save changes'}
+          {saving ? 'Saving…' : 'Save Safety Profile'}
         </button>
       </form>
-    </main>
+    </div>
   );
 }

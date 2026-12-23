@@ -1,23 +1,30 @@
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, '') || 'http://localhost:4000';
+export const API_URL = (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000').replace(
+  /\/$/,
+  '',
+);
 
-export function formatRupees(paise: number): string {
-  const rupees = paise / 100;
-  return Number.isInteger(rupees) ? `₹${rupees}` : `₹${rupees.toFixed(2)}`;
-}
+export const TOKEN_KEY = 'twiggy_genie_token';
 
 export function getStoredToken(): string | null {
   if (typeof window === 'undefined') return null;
-  return localStorage.getItem('twiggy_token');
+  return window.localStorage.getItem(TOKEN_KEY);
 }
 
 export function setStoredToken(token: string | null): void {
   if (typeof window === 'undefined') return;
-  if (token) localStorage.setItem('twiggy_token', token);
-  else localStorage.removeItem('twiggy_token');
+  if (token) {
+    window.localStorage.setItem(TOKEN_KEY, token);
+  } else {
+    window.localStorage.removeItem(TOKEN_KEY);
+  }
 }
 
-export interface ProfileDTO {
+export function formatRupees(paise: number): string {
+  const rs = paise / 100;
+  return Number.isInteger(rs) ? `₹${rs}` : `₹${rs.toFixed(2)}`;
+}
+
+export interface ProfileData {
   userId: string;
   city: string;
   addressLine: string;
@@ -28,7 +35,13 @@ export interface ProfileDTO {
   defaultBudgetPaise: number | null;
 }
 
-export interface CartItemDTO {
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+}
+
+export interface CartItemData {
   dishId: string;
   name: string;
   vegType: string | null;
@@ -41,11 +54,11 @@ export interface CartItemDTO {
   prepMinutes: number;
 }
 
-export interface CartDTO {
+export interface CartData {
   restaurantId: string | null;
   restaurantName: string | null;
   restaurantIsOpenNow: boolean | null;
-  items: CartItemDTO[];
+  items: CartItemData[];
   totalItemCount: number;
   pricing: {
     subtotalPaise: number;
@@ -56,10 +69,10 @@ export interface CartDTO {
   etaMinutes: number | null;
 }
 
-export interface PreviewDTO {
+export interface PreviewData {
   confirmationId: string;
   expiresAt: string;
-  cart: CartDTO;
+  cart: CartData;
   deliveryAddress: {
     city: string;
     addressLine: string;
@@ -72,95 +85,119 @@ export interface PreviewDTO {
     source: 'request' | 'profile' | 'none';
     exceeded: boolean;
   };
-  safetyChecksPassed: boolean;
+  safetyChecksPassed: true;
   notice: string;
 }
 
-export interface OrderDTO {
+export interface OrderData {
   id: string;
   restaurantId: string;
-  restaurantNameSnapshot?: string;
   restaurantName?: string;
+  restaurantNameSnapshot?: string;
   status: 'PLACED' | 'ACCEPTED' | 'PREPARING' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'CANCELLED';
   canCancel: boolean;
-  etaMinutes: number;
   deliveryAddressLine: string;
-  subtotalPaise?: number;
-  deliveryFeePaise?: number;
-  taxesPaise?: number;
-  totalPaise?: number;
+  etaMinutes: number;
   pricing?: {
     subtotalPaise: number;
     deliveryFeePaise: number;
     taxesPaise: number;
     totalPaise: number;
   };
+  subtotalPaise?: number;
+  deliveryFeePaise?: number;
+  taxesPaise?: number;
+  totalPaise?: number;
   items: Array<{
     dishId: string;
-    dishNameSnapshot?: string;
     dishName?: string;
+    dishNameSnapshot?: string;
+    vegType?: string;
+    vegTypeSnapshot?: string;
+    unitPricePaise: number;
     quantity: number;
     lineTotalPaise: number;
   }>;
-  milestones: {
-    PLACED: string;
-    ACCEPTED: string;
-    PREPARING: string;
-    OUT_FOR_DELIVERY: string;
-    DELIVERED: string;
-    CANCELLED: string | null;
-  };
+  milestones: Record<string, string | null>;
+  cancelReason: string | null;
 }
 
-export interface UsualDTO {
-  dishId: string;
-  dishName: string;
+export interface UsualOrderData {
   restaurantId: string;
   restaurantName: string;
-  timesOrdered: number;
-  unitPricePaise: number;
+  orderCount: number;
+  lastOrderedAt: string;
+  items: Array<{
+    dishId: string;
+    dishName: string;
+    quantity: number;
+    unitPricePaise: number;
+  }>;
+  suggestionText: string;
 }
 
-export class ApiClientError extends Error {
-  code: string;
-  suggestion: string;
-  status: number;
+export interface QrDishView {
+  id: string;
+  restaurantId: string;
+  name: string;
+  vegType: string | null;
+  jainFriendly: boolean | null;
+  spiceLevel: number;
+  allergens: string[] | null;
+  pricePaise: number;
+  prepMinutes: number;
+  etaMinutes: number;
+  rating: number;
+  safetyEligible: boolean;
+  blockedReason: string | null;
+}
 
-  constructor(status: number, code: string, message: string, suggestion: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    this.suggestion = suggestion;
-  }
+export interface QrResolutionData {
+  code: string;
+  kind: 'restaurant' | 'dish';
+  restaurant: {
+    id: string;
+    name: string;
+    city: string;
+    cuisine: string;
+    untrustedDescription: string;
+    rating: number;
+    priceBand: number;
+    openHours: string;
+    isOpenNow: boolean;
+    distanceKm: number;
+  };
+  dish: QrDishView | null;
+  suggestedDishes: QrDishView[];
 }
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit = {},
-  token?: string | null,
+  options?: RequestInit & { token?: string | null },
 ): Promise<T> {
-  const bearer = token ?? getStoredToken();
+  const token = options?.token !== undefined ? options.token : getStoredToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...((options.headers as Record<string, string>) ?? {}),
+    ...((options?.headers as Record<string, string>) ?? {}),
   };
-  if (bearer) {
-    headers.Authorization = `Bearer ${bearer}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
-
-  const res = await fetch(`${API_BASE_URL}${path}`, {
+  const res = await fetch(`${API_URL}${path}`, {
     ...options,
     headers,
   });
-
-  const body = await res.json().catch(() => ({}));
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new ApiClientError(
-      res.status,
-      body.code ?? 'INTERNAL_ERROR',
-      body.message ?? `Request failed (${res.status})`,
-      body.suggestion ?? 'Please try again.',
-    );
+    const err = new Error(data.message ?? `Request failed (${res.status})`) as Error & {
+      code?: string;
+      suggestion?: string;
+      status?: number;
+    };
+    err.code = data.code;
+    err.suggestion = data.suggestion;
+    err.status = res.status;
+    throw err;
   }
-  return body as T;
+  return data as T;
 }
