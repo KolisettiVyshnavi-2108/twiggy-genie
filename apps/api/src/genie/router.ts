@@ -1,353 +1,336 @@
-import { randomUUID } from 'node:crypto';
-import { Router } from 'express';
-import { z } from 'zod';
+import { createGoogleGenerativeAI } from '@ai-sdk/google';
+import { createGroq } from '@ai-sdk/groq';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { streamText, tool, jsonSchema, isStepCount, type ModelMessage } from 'ai';
-import { google } from '@ai-sdk/google';
-import { groq } from '@ai-sdk/groq';
-import { AppError, formatRupees, getCartForUser, toStructuredError } from '@twiggy/core';
-import type { AppContext } from '../context.js';
-import { extractBearerToken, requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import {
-  clearPendingPreview,
+  jsonSchema,
+  stepCountIs,
+  streamText,
+  tool,
+  type ModelMessage,
+  type ToolSet,
+} from 'ai';
+import { Router } from 'express';
+import { AppError, getUsualOrderForUser } from '@twiggy/core';
+import { GenieChatInputSchema } from '@twiggy/shared';
+import type { AppContext } from '../context.js';
+import { createAuthMiddleware, type AuthenticatedRequest } from '../middleware/auth.js';
+import {
+  applyToolResultsToGate,
+  commitFirstHighValueConfirmationIfNeeded,
+  createInitialGateState,
   evaluatePlaceOrderGate,
-  GenieStateStore,
-  recordFirstHighValueConfirmation,
-  recordPreviewShown,
+  type GateToolTrace,
 } from './gate.js';
 import { buildGenieSystemPrompt } from './prompts.js';
 
-const ChatRequestSchema = z.object({
-  conversationId: z.string().trim().min(1).max(120).default('default'),
-  message: z.string().trim().min(1).max(2000),
-  history: z
-    .array(
-      z.object({
-        role: z.enum(['user', 'assistant']),
-        content: z.string().max(4000),
-      }),
-    )
-    .max(40)
-    .default([]),
-});
+const MAX_HISTORY_MESSAGES = 24;
+const conversationHistory = new Map<string, ModelMessage[]>();
 
-export interface LlmSelection {
-  provider: 'gemini' | 'groq';
-  modelId: string;
-  model: ReturnType<typeof google> | ReturnType<typeof groq>;
+function getHistory(userId: string, conversationId: string): ModelMessage[] {
+  const key = `${userId}::${conversationId}`;
+  return conversationHistory.get(key) ?? [];
 }
 
-export function resolveLlmModelFromEnv(): LlmSelection {
-  const providerRaw = (process.env.LLM_PROVIDER ?? 'gemini').trim().toLowerCase();
-  if (providerRaw === 'groq') {
-    if (!process.env.GROQ_API_KEY) {
+function saveHistory(userId: string, conversationId: string, messages: ModelMessage[]): void {
+  const key = `${userId}::${conversationId}`;
+  const trimmed = messages.slice(-MAX_HISTORY_MESSAGES);
+  conversationHistory.set(key, trimmed);
+}
+
+function getModel(ctx: AppContext) {
+  if (ctx.config.llmProvider === 'groq') {
+    const apiKey = process.env.GROQ_API_KEY?.trim();
+    if (!apiKey) {
       throw new AppError(
         'INTERNAL_ERROR',
         'GROQ_API_KEY is not configured on the server.',
-        'Set GROQ_API_KEY in .env (or switch LLM_PROVIDER=gemini with GEMINI_API_KEY).',
+        'Set GROQ_API_KEY in .env or switch LLM_PROVIDER=gemini.',
         503,
       );
     }
-    const modelId = (process.env.LLM_MODEL ?? 'llama-3.3-70b-versatile').trim();
-    return { provider: 'groq', modelId, model: groq(modelId) };
+    const provider = createGroq({ apiKey });
+    return provider(ctx.config.llmModel);
   }
 
-  // Default: gemini
-  if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
     throw new AppError(
       'INTERNAL_ERROR',
       'GEMINI_API_KEY is not configured on the server.',
-      'Set GEMINI_API_KEY in .env (or switch LLM_PROVIDER=groq with GROQ_API_KEY).',
+      'Set GEMINI_API_KEY in .env or switch LLM_PROVIDER=groq.',
       503,
     );
   }
-  // @ai-sdk/google reads GOOGLE_GENERATIVE_AI_API_KEY by default
-  if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY && process.env.GEMINI_API_KEY) {
-    process.env.GOOGLE_GENERATIVE_AI_API_KEY = process.env.GEMINI_API_KEY;
-  }
-  const modelId = (process.env.LLM_MODEL ?? 'gemini-3.5-flash-lite').trim();
-  return { provider: 'gemini', modelId, model: google(modelId) };
+  const provider = createGoogleGenerativeAI({ apiKey });
+  return provider(ctx.config.llmModel);
 }
 
-function sanitizeSchemaForLlm(schema: unknown): Record<string, unknown> {
-  if (!schema || typeof schema !== 'object') {
-    return { type: 'object', properties: {} };
-  }
-  const clean = (node: unknown): unknown => {
-    if (Array.isArray(node)) return node.map(clean);
-    if (!node || typeof node !== 'object') return node;
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      if (k === '$schema' || k === 'additionalProperties') continue;
-      out[k] = clean(v);
-    }
-    return out;
-  };
-  return clean(schema) as Record<string, unknown>;
-}
-
-function summarizeCart(cart: Awaited<ReturnType<typeof getCartForUser>>): string {
-  if (!cart.restaurantId || cart.items.length === 0) return 'Empty cart.';
-  const lines = cart.items.map(
-    (i) => `- ${i.name} (${i.dishId}) x${i.quantity} = ${formatRupees(i.lineTotalPaise)}`,
-  );
-  return `Restaurant: ${cart.restaurantName} (${cart.restaurantId}) | Open: ${cart.restaurantIsOpenNow ? 'yes' : 'no'}\n${lines.join('\n')}\nTotal: ${formatRupees(cart.pricing.totalPaise)} (${cart.pricing.totalPaise} paise)`;
-}
-
-export function createGenieRouter(ctx: AppContext, stateStore: GenieStateStore): Router {
-  const router = Router();
-  router.use(requireAuth(ctx));
-
-  router.post('/chat', async (req: AuthenticatedRequest, res) => {
-    const startMs = Date.now();
-    const userId = req.auth!.userId;
-    const token = extractBearerToken(req)!;
-
-    const writeEvent = (event: string, data: unknown) => {
-      if (!res.writableEnded) {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      }
-    };
-
-    let mcpClient: Client | null = null;
+function parseMcpResult(raw: Awaited<ReturnType<Client['callTool']>>) {
+  const isError = Boolean(raw.isError);
+  const contentArr = Array.isArray(raw.content)
+    ? (raw.content as Array<{ type: string; text?: string }>)
+    : [];
+  const textPart = contentArr.find((c) => c.type === 'text');
+  let parsed: unknown = raw.structuredContent ?? null;
+  if (!parsed && textPart?.text) {
     try {
-      const input = ChatRequestSchema.parse(req.body);
-      const llm = resolveLlmModelFromEnv();
+      parsed = JSON.parse(textPart.text);
+    } catch {
+      parsed = { text: textPart.text };
+    }
+  }
+  return { isError, parsed };
+}
+
+function extractRetryableStatus(err: unknown): number | null {
+  if (!err || typeof err !== 'object') return null;
+  const e = err as Record<string, unknown>;
+  if (typeof e.statusCode === 'number') return e.statusCode;
+  if (typeof e.status === 'number') return e.status;
+  return null;
+}
+
+export function createGenieRouter(ctx: AppContext): Router {
+  const router = Router();
+  const requireAuth = createAuthMiddleware(ctx);
+
+  router.delete(
+    '/conversations/:conversationId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const userId = req.auth!.userId;
+        const convId = req.params.conversationId;
+        conversationHistory.delete(`${userId}::${convId}`);
+        await ctx.repo.upsertGenieState(userId, convId, createInitialGateState(), ctx.clock.now());
+        res.json({ ok: true });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post('/chat', requireAuth, async (req: AuthenticatedRequest, res, next) => {
+    const startedAt = Date.now();
+    try {
+      const input = GenieChatInputSchema.parse(req.body);
+      const userId = req.auth!.userId;
+      const bearerToken = req.auth!.token;
+      const now = ctx.clock.now();
+
       const profile = await ctx.repo.getProfile(userId);
       if (!profile) {
-        throw new AppError('NOT_FOUND', 'User profile not found.', 'Sign in again.', 404);
+        throw new AppError('NOT_FOUND', 'Profile not found.', 'Sign in again.', 404);
       }
 
-      // Load persistent state from Postgres so Rules 7 & 8 survive restarts/multi-replica deploys.
-      const persisted = await ctx.repo.getGenieState(userId, input.conversationId);
-      const previousState = persisted ?? stateStore.getOrCreate(userId, input.conversationId);
-      stateStore.set(previousState);
-      const pendingTurnState = { ...previousState, currentTurn: previousState.currentTurn + 1 };
-      const gateDecision = evaluatePlaceOrderGate(pendingTurnState, input.message);
-      const shouldCommitFirstHighValueConfirm =
-        !gateDecision.allowed && Boolean(gateDecision.shouldRecordFirstHighValueConfirm);
-      let toolMutatedState = false;
-      stateStore.set(pendingTurnState);
-      await ctx.repo.saveGenieState(pendingTurnState);
+      // Build model first so missing API key fails cleanly before starting SSE stream
+      const model = getModel(ctx);
 
-      // Connect to this server's own /mcp endpoint authenticated as the user (Rule 2)
-      const port = process.env.PORT ?? '4000';
-      const selfMcpUrl =
-        process.env.SELF_MCP_URL ?? `http://127.0.0.1:${port}/mcp`;
+      const priorState =
+        (await ctx.repo.getGenieState(userId, input.conversationId)) ?? createInitialGateState();
+      const turnState = {
+        ...priorState,
+        currentTurn: priorState.currentTurn + 1,
+      };
+      const gateDecision = evaluatePlaceOrderGate(turnState, input.message);
 
-      mcpClient = new Client({ name: 'twiggy-genie-agent', version: '0.1.0' });
-      const transport = new StreamableHTTPClientTransport(new URL(selfMcpUrl), {
-        requestInit: {
-          headers: { Authorization: `Bearer ${token}` },
-        },
+      // Persist incremented turn? Wait — only commit at the end (or if a tool mutates state),
+      // so a failed/retried LLM turn NEVER looks like a second confirmation!
+      const usualOrder = await getUsualOrderForUser(ctx.repo, userId);
+
+      // Determine loopback MCP URL dynamically from the live Express server port if not fixed
+      const addr = req.socket.localPort;
+      const mcpUrl = addr
+        ? `http://127.0.0.1:${addr}/mcp`
+        : ctx.config.mcpLoopbackUrl ?? 'http://127.0.0.1:4000/mcp';
+
+      // Connect to our OWN /mcp endpoint authenticated strictly as this user (no backdoor!)
+      const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+        requestInit: { headers: { Authorization: `Bearer ${bearerToken}` } },
       });
+      const mcpClient = new Client({ name: 'twiggy-genie-agent', version: '1.0.0' });
       await mcpClient.connect(transport);
-      const listed = await mcpClient.listTools();
 
-      // Switch to SSE stream now that setup succeeded
-      res.setHeader('Content-Type', 'text/event-stream');
+      // Stream newline-delimited JSON events (readable tool traces + text + cart/preview/order)
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
-      res.flushHeaders();
+      res.flushHeaders?.();
 
-      // Build AI SDK tool map from MCP tools.
-      // CRITICAL (Rule 8): place_order is LITERALLY OMITTED unless gateDecision.allowed === true.
-      const aiTools: Record<string, any> = {};
-      for (const mcpTool of listed.tools) {
-        if (mcpTool.name === 'place_order' && !gateDecision.allowed) {
-          continue;
+      const sendEvent = (event: Record<string, unknown>) => {
+        if (!res.writableEnded) {
+          res.write(`${JSON.stringify(event)}\n`);
         }
-        aiTools[mcpTool.name] = tool({
-          description: mcpTool.description ?? mcpTool.name,
-          inputSchema: jsonSchema<Record<string, unknown>>(
-            sanitizeSchemaForLlm(mcpTool.inputSchema),
-          ),
-          execute: async (args) => {
-            const callId = randomUUID();
-            const callStart = Date.now();
-            // Enforce server-pinned confirmationId & highValueConfirmed on place_order
-            const safeArgs =
-              mcpTool.name === 'place_order' && gateDecision.allowed
-                ? {
-                    ...args,
-                    confirmationId: gateDecision.confirmationId,
-                    highValueConfirmed: gateDecision.highValueConfirmed,
-                  }
-                : args;
+      };
 
-            writeEvent('tool_start', { id: callId, name: mcpTool.name, args: safeArgs });
+      sendEvent({
+        type: 'gate',
+        turn: turnState.currentTurn,
+        placeOrderAllowed: gateDecision.allowed,
+        needsSecondConfirmation: gateDecision.needsSecondConfirmation,
+      });
 
-            const result = await mcpClient!.callTool({
-              name: mcpTool.name,
-              arguments: safeArgs,
-            });
-            const durationMs = Date.now() - callStart;
-            const isError = Boolean(result.isError);
-            const rawText = (result.content as Array<{ type: string; text?: string }> | undefined)?.[0]?.text;
-            const data =
-              result.structuredContent ??
-              (rawText
-                ? (() => {
-                    try {
-                      return JSON.parse(rawText);
-                    } catch {
-                      return { text: rawText };
+      const traces: GateToolTrace[] = [];
+
+      try {
+        const { tools: mcpTools } = await mcpClient.listTools();
+        const aiTools: ToolSet = {};
+
+        for (const t of mcpTools) {
+          // Rules 7 & 8 enforced in code: OMIT place_order unless the gate explicitly unlocks it!
+          if (t.name === 'place_order' && !gateDecision.allowed) {
+            continue;
+          }
+
+          aiTools[t.name] = tool({
+            description: t.description ?? t.name,
+            inputSchema: jsonSchema<Record<string, unknown>>(
+              (t.inputSchema as Parameters<typeof jsonSchema>[0]) ?? {
+                type: 'object',
+                properties: {},
+              },
+            ),
+            execute: async (args: Record<string, unknown>) => {
+              // Pin confirmationId and highValueConfirmed on place_order from server gate state
+              const safeArgs =
+                t.name === 'place_order'
+                  ? {
+                      ...args,
+                      confirmationId: gateDecision.confirmationId,
+                      highValueConfirmed: gateDecision.highValueConfirmed,
                     }
-                  })()
-                : {});
+                  : args;
 
-            // Update server-side confirmation gate based on actual tool outcome
-            let liveState = stateStore.getOrCreate(userId, input.conversationId);
-            if (!isError && (mcpTool.name === 'add_to_cart' || mcpTool.name === 'update_cart_item')) {
-              toolMutatedState = true;
-              liveState = clearPendingPreview(liveState);
-              stateStore.set(liveState);
-              await ctx.repo.saveGenieState(liveState);
-              writeEvent('cart_changed', { cart: (data as any).cart ?? null });
-            } else if (!isError && mcpTool.name === 'preview_order') {
-              toolMutatedState = true;
-              const p = data as any;
-              liveState = recordPreviewShown(liveState, {
-                confirmationId: p.confirmationId,
-                totalPaise: p.cart?.pricing?.totalPaise ?? 0,
-                requiresHighValueConfirmation: Boolean(p.requiresHighValueConfirmation),
-              });
-              stateStore.set(liveState);
-              await ctx.repo.saveGenieState(liveState);
-              writeEvent('preview', { preview: p });
-            } else if (!isError && mcpTool.name === 'place_order') {
-              toolMutatedState = true;
-              liveState = clearPendingPreview(liveState);
-              stateStore.set(liveState);
-              await ctx.repo.saveGenieState(liveState);
-              writeEvent('order_placed', { order: (data as any).order ?? null });
-              writeEvent('cart_changed', { cart: null });
-            }
+              sendEvent({ type: 'tool_call', toolName: t.name, args: safeArgs });
+              const rawResult = await mcpClient.callTool({ name: t.name, arguments: safeArgs });
+              const { isError, parsed } = parseMcpResult(rawResult);
 
-            writeEvent('tool_result', {
-              id: callId,
-              name: mcpTool.name,
-              isError,
-              durationMs,
-              data,
-            });
+              traces.push({ toolName: t.name, isError, result: parsed });
+              sendEvent({ type: 'tool_result', toolName: t.name, isError, result: parsed });
 
-            return isError ? { error: data } : data;
+              // Push convenience UI updates for live cart, preview card, and order tracker
+              if (!isError && parsed && typeof parsed === 'object') {
+                const obj = parsed as Record<string, unknown>;
+                if (obj.cart) {
+                  sendEvent({ type: 'cart', cart: obj.cart });
+                }
+                if (t.name === 'preview_order' && typeof obj.confirmationId === 'string') {
+                  sendEvent({ type: 'preview', preview: obj });
+                }
+                if (
+                  (t.name === 'place_order' ||
+                    t.name === 'track_order' ||
+                    t.name === 'cancel_order') &&
+                  obj.order
+                ) {
+                  sendEvent({ type: 'order', order: obj.order });
+                }
+              }
+
+              return { isError, result: parsed };
+            },
+          });
+        }
+
+        const systemPrompt = buildGenieSystemPrompt({
+          profile,
+          now,
+          gateDecision,
+          usualOrder,
+        });
+
+        const history = getHistory(userId, input.conversationId);
+        const messages: ModelMessage[] = [
+          ...history,
+          { role: 'user', content: input.message },
+        ];
+
+        const result = streamText({
+          model,
+          system: systemPrompt,
+          messages,
+          tools: aiTools,
+          stopWhen: stepCountIs(12),
+          maxOutputTokens: 1024,
+        });
+
+        let fullText = '';
+        let streamError: unknown = null;
+        for await (const part of result.fullStream) {
+          if (part.type === 'text-delta') {
+            fullText += part.text;
+            sendEvent({ type: 'text', delta: part.text });
+          } else if (part.type === 'error') {
+            streamError = part.error;
+          }
+        }
+
+        if (streamError) {
+          throw streamError;
+        }
+
+        const usage = await result.totalUsage;
+        const { state: postToolState, mutated } = applyToolResultsToGate(turnState, traces);
+        const finalState = commitFirstHighValueConfirmationIfNeeded(
+          postToolState,
+          input.message,
+          fullText,
+        );
+
+        // Persist gate state only on non-empty reply or tool state mutation
+        if (fullText.trim() || mutated) {
+          await ctx.repo.upsertGenieState(userId, input.conversationId, finalState, ctx.clock.now());
+        }
+
+        if (fullText.trim()) {
+          saveHistory(userId, input.conversationId, [
+            ...messages,
+            { role: 'assistant', content: fullText },
+          ]);
+        }
+
+        sendEvent({
+          type: 'usage',
+          inputTokens: usage?.inputTokens ?? 0,
+          outputTokens: usage?.outputTokens ?? 0,
+          totalTokens: usage?.totalTokens ?? 0,
+          latencyMs: Date.now() - startedAt,
+        });
+
+        sendEvent({
+          type: 'done',
+          toolCallsCount: traces.length,
+          latencyMs: Date.now() - startedAt,
+          gate: {
+            needsSecondConfirmation:
+              finalState.lastPreviewRequiresHighValue &&
+              finalState.firstConfirmAtTurn !== null,
+            hasPendingPreview: finalState.lastPreviewConfirmationId !== null,
           },
         });
-      }
-
-      const cartNow = await getCartForUser(ctx.repo, userId, ctx.clock.now());
-      const systemPrompt = buildGenieSystemPrompt(profile, gateDecision, summarizeCart(cartNow));
-
-      const messages: ModelMessage[] = [
-        ...input.history.map((m) => ({ role: m.role, content: m.content })),
-        { role: 'user', content: input.message },
-      ];
-
-      const streamResult = streamText({
-        model: llm.model,
-        system: systemPrompt,
-        messages,
-        tools: aiTools,
-        stopWhen: isStepCount(12),
-        maxRetries: 1,
-      });
-
-      let fullText = '';
-      let usage: {
-        promptTokens: number;
-        completionTokens: number;
-        totalTokens: number;
-      } | null = null;
-      let streamErrorMsg: string | null = null;
-
-      for await (const part of streamResult.fullStream) {
-        if (part.type === 'text-delta') {
-          fullText += part.text;
-          writeEvent('text_delta', { delta: part.text });
-        } else if (part.type === 'error') {
-          console.error('[genie stream error]', part.error);
-          const rawErr = part.error as any;
-          streamErrorMsg =
-            rawErr?.responseBody ||
-            rawErr?.message ||
-            (typeof rawErr === 'string' ? rawErr : 'LLM stream error');
-          break;
-        } else if (part.type === 'finish') {
-          const u = part.totalUsage;
-          const promptTokens = u.inputTokens ?? 0;
-          const completionTokens = u.outputTokens ?? 0;
-          usage = {
-            promptTokens,
-            completionTokens,
-            totalTokens: u.totalTokens ?? promptTokens + completionTokens,
-          };
+      } catch (err) {
+        const { state: postToolState, mutated } = applyToolResultsToGate(turnState, traces);
+        // If a tool already mutated DB state (e.g. cart changed or order placed), persist that mutation;
+        // otherwise roll back completely so retries never falsely advance confirmation turns!
+        if (mutated) {
+          await ctx.repo.upsertGenieState(userId, input.conversationId, postToolState, ctx.clock.now());
         }
-      }
-
-      if (streamErrorMsg) {
-        if (!toolMutatedState) {
-          stateStore.set(previousState);
-          await ctx.repo.saveGenieState(previousState);
-        }
-        writeEvent('error', {
-          code: 'INTERNAL_ERROR',
-          message: `LLM error (${llm.provider}/${llm.modelId}): ${String(streamErrorMsg).slice(0, 300)}`,
-          suggestion: 'Check GEMINI_API_KEY / GROQ_API_KEY, model name, or network access in .env.',
+        const statusCode = extractRetryableStatus(err);
+        console.error('[Genie Error]', err);
+        sendEvent({
+          type: 'error',
+          code: statusCode === 429 ? 'RATE_LIMITED' : 'INTERNAL_ERROR',
+          statusCode: statusCode ?? 500,
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Genie encountered an error while handling your request.',
         });
-        res.end();
-        return;
+      } finally {
+        await mcpClient.close();
+        if (!res.writableEnded) res.end();
       }
-
-      // Only commit the FIRST confirmation for > ₹2,000 orders AFTER Genie actually
-      // replied to the user asking for a second explicit confirmation.
-      let latestState = stateStore.getOrCreate(userId, input.conversationId);
-      if (shouldCommitFirstHighValueConfirm && !toolMutatedState && fullText.trim().length > 0) {
-        latestState = recordFirstHighValueConfirmation(latestState);
-        stateStore.set(latestState);
-        await ctx.repo.saveGenieState(latestState);
-      }
-
-      writeEvent('meta', {
-        conversationId: input.conversationId,
-        provider: llm.provider,
-        model: llm.modelId,
-        latencyMs: Date.now() - startMs,
-        usage,
-        pendingPreview: latestState.pendingPreview,
-        gateReason: gateDecision.allowed ? 'unlocked' : gateDecision.reason,
-      });
-      writeEvent('done', { message: fullText });
-      res.end();
-    } catch (err) {
-      console.error('[genie error]', err);
-      const { status, body } = toStructuredError(err);
-      if (!res.headersSent) {
-        res.status(status).json(body);
-      } else {
-        writeEvent('error', body);
-        res.end();
-      }
-    } finally {
-      if (mcpClient) {
-        await mcpClient.close().catch(() => undefined);
-      }
-    }
-  });
-
-  /** Returns current server-side confirmation state for UI banners/buttons. */
-  router.get('/state/:conversationId', async (req: AuthenticatedRequest, res, next) => {
-    try {
-      const conversationId = String(req.params.conversationId || 'default');
-      const persisted = await ctx.repo.getGenieState(req.auth!.userId, conversationId);
-      const state = persisted ?? stateStore.getOrCreate(req.auth!.userId, conversationId);
-      res.json({
-        conversationId,
-        currentTurn: state.currentTurn,
-        pendingPreview: state.pendingPreview,
-      });
     } catch (err) {
       next(err);
     }

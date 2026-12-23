@@ -1,191 +1,201 @@
-export interface PendingPreviewState {
-  confirmationId: string;
-  totalPaise: number;
-  requiresHighValueConfirmation: boolean;
-  shownAtTurn: number;
-  /** For orders strictly > ₹2,000, records the turn index of the first explicit "yes" */
-  firstConfirmAtTurn: number | null;
+import type { GenieGateState } from '@twiggy/core';
+
+export interface GateToolTrace {
+  toolName: string;
+  isError: boolean;
+  result?: unknown;
 }
 
-export interface GenieConversationState {
-  conversationId: string;
-  userId: string;
-  currentTurn: number;
-  pendingPreview: PendingPreviewState | null;
-}
-
-export type GateDecision =
-  | {
-      allowed: true;
-      confirmationId: string;
-      highValueConfirmed: boolean;
-    }
-  | {
-      allowed: false;
-      reason:
-        | 'no_preview'
-        | 'same_turn'
-        | 'no_affirmation'
-        | 'needs_second_high_value_confirm'
-        | 'same_turn_high_value';
-      shouldRecordFirstHighValueConfirm?: boolean;
-    };
-
-const DISQUALIFYING_PATTERNS = [
-  /\b(no|nope|nah|cancel|stop|wait|hold on|never mind|nevermind|don'?t|do not|change|swap|replace|remove|delete|add|instead|actually|unless|but|however|maybe|not yet|hold off)\b/i,
-  /\?/,
-];
-
-const AFFIRMATIVE_PATTERNS = [
-  /^(yes|yeah|yep|yup|sure|ok|okay|confirm|confirmed|approve|approved|proceed|go ahead|place it|order it|do it|book it|looks good|sounds good|perfect)\b/i,
-  /\b(yes[,\s]+(please|confirm|go ahead|place|order|proceed|i confirm|approve))\b/i,
-  /\b(confirm\s+(the\s+)?order|place\s+(the\s+|my\s+)?order|go ahead and (place|order)|approve\s+(the\s+|this\s+)?(order|high[- ]value|total))\b/i,
-  /\bi\s+(explicitly\s+)?confirm\b/i,
-];
-
-/**
- * Strict, fail-closed detector for an explicit user "yes" confirmation message.
- * Any hedging, negation, edit intent, or question returns false.
- */
-export function isClearAffirmation(rawMessage: string): boolean {
-  const text = rawMessage.trim();
-  if (!text || text.length > 200) return false;
-  if (DISQUALIFYING_PATTERNS.some((re) => re.test(text))) return false;
-  return AFFIRMATIVE_PATTERNS.some((re) => re.test(text));
-}
-
-export function createInitialConversationState(
-  userId: string,
-  conversationId: string,
-): GenieConversationState {
+export function createInitialGateState(): GenieGateState {
   return {
-    conversationId,
-    userId,
     currentTurn: 0,
-    pendingPreview: null,
+    lastPreviewTurn: null,
+    lastPreviewConfirmationId: null,
+    lastPreviewCartHash: null,
+    lastPreviewRequiresHighValue: false,
+    lastPreviewTotalPaise: null,
+    firstConfirmAtTurn: null,
+    lastCartChangeTurn: -1,
   };
 }
 
+const NEGATION_OR_MODIFIER_RE =
+  /\b(no|nope|nah|nahi|nhi|mat|na|not|wait|ruko|ruk|hold|stop|cancel|band|never|change|badal|swap|instead|but|lekin|par|magar|except|add|remove|hatao|hatado|delete|reduce|increase|make it|zyada|kam|less|more|spicy|mild|extra|without|bina|different|dusra|doosra)\b/i;
+
+const AFFIRMATIVE_RE =
+  /^(?:(?:haan+|han+|ha|haanji|hanji|yes|yep|yeah|yup|ok|okay|okey|k|sure|done|bilkul|pakka|sahi(?:\s+hai)?|theek(?:\s+hai)?|thik(?:\s+hai)?|chalo|chalega|confirm(?:ed)?|go ahead|proceed|looks? good|sounds? good|perfect|great|awesome|fine|alright)(?:[\s,!.]*(?:ji|hai|bhai|yaar|please|plz|bilkul|pakka|kar\s*do|kardo|order\s*kar\s*do|order\s*kardo|place\s*(?:it|the\s*order)|go\s*ahead|proceed|confirm(?:\s*it)?|now|do\s*it)?)?$|(?:order|place|book|confirm|bhej|laga|kar)\s+(?:it|now|the\s+order|order|that|this|kar\s*do|kardo|do|dijiye|de(?:\s+do)?|bhai|please|plz)(?:\s+(?:please|plz|bhai|now))?$)/i;
+
 /**
- * Evaluates Rule 7 & Rule 8:
- * - `place_order` is ONLY unlocked when a preview was shown in an EARLIER user turn,
- *   no cart mutation occurred since, and the current user message clearly affirms.
- * - For orders strictly above ₹2,000, a FIRST later affirmation records `firstConfirmAtTurn`
- *   and asks for a SECOND explicit confirmation on a subsequent turn.
+ * Checks whether a user reply is a clear, unambiguous affirmation in English or Hinglish.
+ * Any question mark, negation, or modification request returns false.
  */
-export function evaluatePlaceOrderGate(
-  state: GenieConversationState,
-  userMessage: string,
-): GateDecision {
-  const pending = state.pendingPreview;
-  if (!pending) {
-    return { allowed: false, reason: 'no_preview' };
-  }
-  if (state.currentTurn <= pending.shownAtTurn) {
-    return { allowed: false, reason: 'same_turn' };
-  }
-  if (!isClearAffirmation(userMessage)) {
-    return { allowed: false, reason: 'no_affirmation' };
+export function isAffirmativeMessage(raw: string): boolean {
+  const cleaned = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!cleaned || cleaned.length > 80) return false;
+  if (cleaned.includes('?')) return false;
+  if (NEGATION_OR_MODIFIER_RE.test(cleaned)) return false;
+
+  // Normalize punctuation endings for simple phrase matching
+  const stripped = cleaned.replace(/[.!]+$/g, '').trim();
+  if (!stripped) return false;
+
+  // Reject bare polite filler with no affirmation
+  if (stripped === 'please' || stripped === 'plz' || stripped === 'bhai' || stripped === 'yaar' || stripped === 'genie') {
+    return false;
   }
 
-  if (!pending.requiresHighValueConfirmation) {
+  return AFFIRMATIVE_RE.test(stripped);
+}
+
+/**
+ * Returns true if there is an active, un-voided preview from an EARLIER turn.
+ */
+export function hasValidPreviewFromEarlierTurn(state: GenieGateState): boolean {
+  if (!state.lastPreviewConfirmationId || state.lastPreviewTurn === null) return false;
+  if (state.lastPreviewTurn >= state.currentTurn) return false;
+  if (state.lastCartChangeTurn >= state.lastPreviewTurn) return false;
+  return true;
+}
+
+export interface PlaceOrderGateDecision {
+  allowed: boolean;
+  reason: string;
+  needsFirstConfirmation: boolean;
+  needsSecondConfirmation: boolean;
+  confirmationId: string | null;
+  highValueConfirmed: boolean;
+}
+
+/**
+ * Enforces Rules 7 & 8 strictly in code:
+ * - Normal orders (<= ₹2,000): preview in an earlier turn + clear yes in a LATER turn.
+ * - High-value orders (> ₹2,000): preview + first clear yes + SECOND clear yes in a LATER turn.
+ */
+export function evaluatePlaceOrderGate(
+  state: GenieGateState,
+  userMessage: string,
+): PlaceOrderGateDecision {
+  if (!hasValidPreviewFromEarlierTurn(state)) {
     return {
-      allowed: true,
-      confirmationId: pending.confirmationId,
+      allowed: false,
+      reason: 'No valid preview from an earlier turn.',
+      needsFirstConfirmation: true,
+      needsSecondConfirmation: false,
+      confirmationId: null,
       highValueConfirmed: false,
     };
   }
 
-  // Strictly > ₹2,000 requires two separate later confirmation turns
-  if (pending.firstConfirmAtTurn === null) {
+  const affirming = isAffirmativeMessage(userMessage);
+  if (!affirming) {
     return {
       allowed: false,
-      reason: 'needs_second_high_value_confirm',
-      shouldRecordFirstHighValueConfirm: true,
+      reason: 'User message is not a clear yes/haan confirmation.',
+      needsFirstConfirmation: !state.lastPreviewRequiresHighValue || state.firstConfirmAtTurn === null,
+      needsSecondConfirmation: state.lastPreviewRequiresHighValue && state.firstConfirmAtTurn !== null,
+      confirmationId: state.lastPreviewConfirmationId,
+      highValueConfirmed: false,
     };
   }
-  if (state.currentTurn <= pending.firstConfirmAtTurn) {
-    return { allowed: false, reason: 'same_turn_high_value' };
+
+  if (state.lastPreviewRequiresHighValue) {
+    if (
+      state.firstConfirmAtTurn === null ||
+      state.firstConfirmAtTurn <= state.lastPreviewTurn! ||
+      state.firstConfirmAtTurn >= state.currentTurn
+    ) {
+      return {
+        allowed: false,
+        reason: 'Order exceeds ₹2,000: this is only the first confirmation; ask again explicitly.',
+        needsFirstConfirmation: false,
+        needsSecondConfirmation: true,
+        confirmationId: state.lastPreviewConfirmationId,
+        highValueConfirmed: false,
+      };
+    }
+
+    return {
+      allowed: true,
+      reason: 'Second explicit confirmation received for high-value order (> ₹2,000).',
+      needsFirstConfirmation: false,
+      needsSecondConfirmation: false,
+      confirmationId: state.lastPreviewConfirmationId,
+      highValueConfirmed: true,
+    };
   }
 
   return {
     allowed: true,
-    confirmationId: pending.confirmationId,
-    highValueConfirmed: true,
+    reason: 'Explicit confirmation received after preview.',
+    needsFirstConfirmation: false,
+    needsSecondConfirmation: false,
+    confirmationId: state.lastPreviewConfirmationId,
+    highValueConfirmed: false,
   };
 }
 
-export function recordPreviewShown(
-  state: GenieConversationState,
-  preview: {
-    confirmationId: string;
-    totalPaise: number;
-    requiresHighValueConfirmation: boolean;
-  },
-): GenieConversationState {
-  return {
-    ...state,
-    pendingPreview: {
-      confirmationId: preview.confirmationId,
-      totalPaise: preview.totalPaise,
-      requiresHighValueConfirmation: preview.requiresHighValueConfirmation,
-      shownAtTurn: state.currentTurn,
-      firstConfirmAtTurn: null,
-    },
-  };
-}
+export function applyToolResultsToGate(
+  initial: GenieGateState,
+  traces: GateToolTrace[],
+): { state: GenieGateState; mutated: boolean } {
+  const next: GenieGateState = { ...initial };
+  let mutated = false;
 
-export function clearPendingPreview(state: GenieConversationState): GenieConversationState {
-  return {
-    ...state,
-    pendingPreview: null,
-  };
-}
+  for (const trace of traces) {
+    if (trace.isError) continue;
 
-export function recordFirstHighValueConfirmation(
-  state: GenieConversationState,
-): GenieConversationState {
-  if (!state.pendingPreview) return state;
-  return {
-    ...state,
-    pendingPreview: {
-      ...state.pendingPreview,
-      firstConfirmAtTurn: state.currentTurn,
-    },
-  };
+    if (trace.toolName === 'add_to_cart' || trace.toolName === 'update_cart_item') {
+      next.lastCartChangeTurn = next.currentTurn;
+      next.lastPreviewTurn = null;
+      next.lastPreviewConfirmationId = null;
+      next.lastPreviewCartHash = null;
+      next.lastPreviewRequiresHighValue = false;
+      next.lastPreviewTotalPaise = null;
+      next.firstConfirmAtTurn = null;
+      mutated = true;
+    } else if (trace.toolName === 'preview_order' && trace.result && typeof trace.result === 'object') {
+      const p = trace.result as Record<string, unknown>;
+      if (typeof p.confirmationId === 'string') {
+        const cartObj = p.cart as { pricing?: { totalPaise?: number } } | undefined;
+        next.lastPreviewTurn = next.currentTurn;
+        next.lastPreviewConfirmationId = p.confirmationId;
+        next.lastPreviewRequiresHighValue = Boolean(p.requiresHighValueConfirmation);
+        next.lastPreviewTotalPaise =
+          typeof cartObj?.pricing?.totalPaise === 'number' ? cartObj.pricing.totalPaise : null;
+        next.firstConfirmAtTurn = null;
+        mutated = true;
+      }
+    } else if (trace.toolName === 'place_order') {
+      next.lastPreviewTurn = null;
+      next.lastPreviewConfirmationId = null;
+      next.lastPreviewCartHash = null;
+      next.lastPreviewRequiresHighValue = false;
+      next.lastPreviewTotalPaise = null;
+      next.firstConfirmAtTurn = null;
+      mutated = true;
+    }
+  }
+
+  return { state: next, mutated };
 }
 
 /**
- * In-memory conversation gate store keyed by `${userId}:${conversationId}`.
- * Isolated per authenticated userId so one user can never unlock another's confirmation.
+ * Commits firstConfirmAtTurn ONLY after a non-empty assistant reply succeeds.
+ * Prevents a failed/retried LLM turn from acting as a second confirmation.
  */
-export class GenieStateStore {
-  private readonly states = new Map<string, GenieConversationState>();
+export function commitFirstHighValueConfirmationIfNeeded(
+  state: GenieGateState,
+  userMessage: string,
+  assistantText: string,
+): GenieGateState {
+  if (!assistantText.trim()) return state;
+  if (!hasValidPreviewFromEarlierTurn(state)) return state;
+  if (!state.lastPreviewRequiresHighValue) return state;
+  if (state.firstConfirmAtTurn !== null) return state;
+  if (!isAffirmativeMessage(userMessage)) return state;
 
-  private key(userId: string, conversationId: string): string {
-    return `${userId}::${conversationId}`;
-  }
-
-  getOrCreate(userId: string, conversationId: string): GenieConversationState {
-    const k = this.key(userId, conversationId);
-    const existing = this.states.get(k);
-    if (existing) return existing;
-    const fresh = createInitialConversationState(userId, conversationId);
-    this.states.set(k, fresh);
-    return fresh;
-  }
-
-  set(state: GenieConversationState): void {
-    this.states.set(this.key(state.userId, state.conversationId), state);
-  }
-
-  /** Called whenever a user's cart changes via REST so Genie's pending preview is immediately voided. */
-  voidUserPreviews(userId: string): void {
-    const prefix = `${userId}::`;
-    for (const [k, state] of this.states.entries()) {
-      if (k.startsWith(prefix) && state.pendingPreview !== null) {
-        this.states.set(k, clearPendingPreview(state));
-      }
-    }
-  }
+  return {
+    ...state,
+    firstConfirmAtTurn: state.currentTurn,
+  };
 }

@@ -1,124 +1,139 @@
 import { describe, expect, it } from 'vitest';
 import {
-  clearPendingPreview,
-  createInitialConversationState,
+  applyToolResultsToGate,
+  commitFirstHighValueConfirmationIfNeeded,
+  createInitialGateState,
   evaluatePlaceOrderGate,
-  GenieStateStore,
-  isClearAffirmation,
-  recordFirstHighValueConfirmation,
-  recordPreviewShown,
+  isAffirmativeMessage,
 } from '../src/genie/gate.js';
 
-describe('Phase 4: Genie Confirmation Gate (Rules 7 & 8)', () => {
-  it('distinguishes clear affirmations from edits, questions, or negations', () => {
-    expect(isClearAffirmation('yes')).toBe(true);
-    expect(isClearAffirmation('Yes, go ahead and place the order')).toBe(true);
-    expect(isClearAffirmation('confirm')).toBe(true);
-    expect(isClearAffirmation('Place it!')).toBe(true);
+describe('Phase 4: Genie Confirmation Gate (Rules 7 & 8) + Hinglish', () => {
+  it('recognizes English and Hinglish affirmations while rejecting negations/edits', () => {
+    // English
+    expect(isAffirmativeMessage('yes')).toBe(true);
+    expect(isAffirmativeMessage('Yes, please!')).toBe(true);
+    expect(isAffirmativeMessage('looks good')).toBe(true);
+    expect(isAffirmativeMessage('go ahead')).toBe(true);
+    expect(isAffirmativeMessage('confirm')).toBe(true);
 
-    expect(isClearAffirmation('no')).toBe(false);
-    expect(isClearAffirmation('wait, change it to 2')).toBe(false);
-    expect(isClearAffirmation('yes but remove the paneer')).toBe(false);
-    expect(isClearAffirmation('should I confirm?')).toBe(false);
-    expect(isClearAffirmation("don't place it yet")).toBe(false);
-    expect(isClearAffirmation('actually make it spicy')).toBe(false);
+    // Hinglish
+    expect(isAffirmativeMessage('haan')).toBe(true);
+    expect(isAffirmativeMessage('haanji')).toBe(true);
+    expect(isAffirmativeMessage('theek hai')).toBe(true);
+    expect(isAffirmativeMessage('haan kar do')).toBe(true);
+    expect(isAffirmativeMessage('order kar do')).toBe(true);
+    expect(isAffirmativeMessage('bilkul')).toBe(true);
+    expect(isAffirmativeMessage('pakka')).toBe(true);
+
+    // Must reject negations, questions, edits
+    expect(isAffirmativeMessage('no')).toBe(false);
+    expect(isAffirmativeMessage('nahi')).toBe(false);
+    expect(isAffirmativeMessage('wait')).toBe(false);
+    expect(isAffirmativeMessage('ruko')).toBe(false);
+    expect(isAffirmativeMessage('yes but swap paneer')).toBe(false);
+    expect(isAffirmativeMessage('haan lekin ek aur add karo')).toBe(false);
+    expect(isAffirmativeMessage('yes?')).toBe(false);
+    expect(isAffirmativeMessage('please')).toBe(false);
   });
 
-  it('refuses place_order without a prior preview or in the SAME turn as preview', () => {
-    let state = createInitialConversationState('u1', 'c1');
-    state = { ...state, currentTurn: 1 };
-    expect(evaluatePlaceOrderGate(state, 'yes')).toEqual({ allowed: false, reason: 'no_preview' });
+  it('keeps place_order locked until a later user turn clearly says yes/haan', () => {
+    let state = createInitialGateState();
+    state.currentTurn = 1;
+    expect(evaluatePlaceOrderGate(state, 'order biryani').allowed).toBe(false);
 
-    // Preview shown in turn 1; cannot place in turn 1 even if message says "yes"
-    state = recordPreviewShown(state, {
-      confirmationId: 'conf-1',
-      totalPaise: 35_000,
-      requiresHighValueConfirmation: false,
-    });
-    expect(evaluatePlaceOrderGate(state, 'yes')).toEqual({ allowed: false, reason: 'same_turn' });
+    // Preview succeeds on turn 1
+    state = applyToolResultsToGate(state, [
+      {
+        toolName: 'preview_order',
+        isError: false,
+        result: {
+          confirmationId: '11111111-1111-1111-1111-111111111111',
+          requiresHighValueConfirmation: false,
+          cart: { pricing: { totalPaise: 25000 } },
+        },
+      },
+    ]).state;
+    // Same turn CANNOT unlock place_order
+    expect(evaluatePlaceOrderGate(state, 'yes').allowed).toBe(false);
 
-    // Turn 2 with "no" / edit -> still locked
-    state = { ...state, currentTurn: 2 };
-    expect(evaluatePlaceOrderGate(state, 'swap it for dosa')).toEqual({
-      allowed: false,
-      reason: 'no_affirmation',
-    });
+    // Later turn with ambiguous message stays locked
+    state.currentTurn = 2;
+    expect(evaluatePlaceOrderGate(state, 'maybe later').allowed).toBe(false);
 
-    // Turn 3 with clear "yes" -> unlocked!
-    state = { ...state, currentTurn: 3 };
-    expect(evaluatePlaceOrderGate(state, 'Yes, place it')).toEqual({
+    // Later turn with Hinglish affirmation unlocks!
+    expect(evaluatePlaceOrderGate(state, 'haan order kar do')).toMatchObject({
       allowed: true,
-      confirmationId: 'conf-1',
+      confirmationId: '11111111-1111-1111-1111-111111111111',
       highValueConfirmed: false,
     });
   });
 
-  it('voids pending preview immediately on any cart mutation', () => {
-    let state = createInitialConversationState('u1', 'c1');
-    state = { ...state, currentTurn: 1 };
-    state = recordPreviewShown(state, {
-      confirmationId: 'conf-1',
-      totalPaise: 35_000,
-      requiresHighValueConfirmation: false,
-    });
-    state = clearPendingPreview(state);
-    state = { ...state, currentTurn: 2 };
-    expect(evaluatePlaceOrderGate(state, 'yes')).toEqual({ allowed: false, reason: 'no_preview' });
+  it('requires TWO separate confirming turns above ₹2,000 and ignores empty/failed replies', () => {
+    let state = createInitialGateState();
+    state.currentTurn = 1;
+    state = applyToolResultsToGate(state, [
+      {
+        toolName: 'preview_order',
+        isError: false,
+        result: {
+          confirmationId: '22222222-2222-2222-2222-222222222222',
+          requiresHighValueConfirmation: true,
+          cart: { pricing: { totalPaise: 350000 } },
+        },
+      },
+    ]).state;
 
-    // Store voidUserPreviews voids only that user's conversations
-    const store = new GenieStateStore();
-    let sA = store.getOrCreate('user-a', 'conv-1');
-    sA = recordPreviewShown({ ...sA, currentTurn: 1 }, {
-      confirmationId: 'conf-a',
-      totalPaise: 30_000,
-      requiresHighValueConfirmation: false,
-    });
-    store.set(sA);
-
-    let sB = store.getOrCreate('user-b', 'conv-1');
-    sB = recordPreviewShown({ ...sB, currentTurn: 1 }, {
-      confirmationId: 'conf-b',
-      totalPaise: 30_000,
-      requiresHighValueConfirmation: false,
-    });
-    store.set(sB);
-
-    store.voidUserPreviews('user-a');
-    expect(store.getOrCreate('user-a', 'conv-1').pendingPreview).toBeNull();
-    expect(store.getOrCreate('user-b', 'conv-1').pendingPreview?.confirmationId).toBe('conf-b');
-  });
-
-  it('requires TWO separate later confirmation turns for orders strictly above ₹2,000', () => {
-    let state = createInitialConversationState('u1', 'c1');
-    state = { ...state, currentTurn: 1 };
-    state = recordPreviewShown(state, {
-      confirmationId: 'conf-hv',
-      totalPaise: 250_000, // ₹2,500
-      requiresHighValueConfirmation: true,
-    });
-
-    // Turn 2: first "yes" records firstConfirmAtTurn, does NOT unlock place_order
-    state = { ...state, currentTurn: 2 };
-    const first = evaluatePlaceOrderGate(state, 'yes');
-    expect(first.allowed).toBe(false);
-    if (!first.allowed) {
-      expect(first.reason).toBe('needs_second_high_value_confirm');
-      expect(first.shouldRecordFirstHighValueConfirm).toBe(true);
-    }
-    state = recordFirstHighValueConfirmation(state);
-
-    // Same turn (turn 2) cannot satisfy second confirmation
-    expect(evaluatePlaceOrderGate(state, 'yes confirm')).toEqual({
+    // Turn 2: first yes → still NOT allowed, asks for second confirmation
+    state.currentTurn = 2;
+    expect(evaluatePlaceOrderGate(state, 'yes')).toMatchObject({
       allowed: false,
-      reason: 'same_turn_high_value',
+      needsSecondConfirmation: true,
     });
 
-    // Turn 3: second explicit "yes" unlocks place_order with highValueConfirmed: true
-    state = { ...state, currentTurn: 3 };
-    expect(evaluatePlaceOrderGate(state, 'Yes, I confirm the order above ₹2,000')).toEqual({
+    // Empty reply (simulating transient LLM error) must NOT record firstConfirmAtTurn
+    const afterFailed = commitFirstHighValueConfirmationIfNeeded(state, 'yes', '');
+    expect(afterFailed.firstConfirmAtTurn).toBeNull();
+
+    // Non-empty reply commits first confirmation
+    state = commitFirstHighValueConfirmationIfNeeded(
+      state,
+      'yes',
+      'This order exceeds ₹2,000. Please confirm a second time.',
+    );
+    expect(state.firstConfirmAtTurn).toBe(2);
+
+    // Same turn 2 still locked
+    expect(evaluatePlaceOrderGate(state, 'yes').allowed).toBe(false);
+
+    // Turn 3: second explicit Hinglish confirmation unlocks with highValueConfirmed: true
+    state.currentTurn = 3;
+    expect(evaluatePlaceOrderGate(state, 'haan pakka')).toMatchObject({
       allowed: true,
-      confirmationId: 'conf-hv',
+      confirmationId: '22222222-2222-2222-2222-222222222222',
       highValueConfirmed: true,
     });
+  });
+
+  it('voids pending confirmation on any cart modification', () => {
+    let state = createInitialGateState();
+    state.currentTurn = 1;
+    state = applyToolResultsToGate(state, [
+      {
+        toolName: 'preview_order',
+        isError: false,
+        result: {
+          confirmationId: '33333333-3333-3333-3333-333333333333',
+          requiresHighValueConfirmation: false,
+        },
+      },
+    ]).state;
+
+    state.currentTurn = 2;
+    state = applyToolResultsToGate(state, [
+      { toolName: 'update_cart_item', isError: false, result: {} },
+    ]).state;
+
+    state.currentTurn = 3;
+    expect(evaluatePlaceOrderGate(state, 'yes').allowed).toBe(false);
   });
 });
