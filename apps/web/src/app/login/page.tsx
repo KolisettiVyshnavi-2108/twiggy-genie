@@ -26,11 +26,31 @@ export default function LoginPage() {
     setAllergens((prev) => (prev.includes(a) ? prev.filter((x) => x !== a) : [...prev, a]));
   }
 
-  function fillDemo() {
+  async function loginWithDemo() {
+    const demoEmail = 'demo@twiggy.local';
+    const demoPassword = 'TwiggyDemo123!';
     setMode('login');
-    setEmail('demo@twiggy.local');
-    setPassword('TwiggyDemo123!');
+    setEmail(demoEmail);
+    setPassword(demoPassword);
+    setBusy(true);
     setError(null);
+    try {
+      const res = await apiFetch<{ token: string }>('/api/auth/login', {
+        method: 'POST',
+        token: null,
+        body: JSON.stringify({ email: demoEmail, password: demoPassword }),
+      });
+      setStoredToken(res.token);
+      router.push('/');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Demo login failed: ${err.message}`
+          : 'Demo login failed. Make sure the API server is running on port 4000.',
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -242,10 +262,11 @@ export default function LoginPage() {
               </div>
               <button
                 type="button"
-                onClick={fillDemo}
-                className="shrink-0 rounded-xl border border-[#ea580c]/30 bg-white px-3 py-1.5 text-xs font-bold text-[#ea580c] hover:bg-[#fff3eb]"
+                disabled={busy}
+                onClick={() => void loginWithDemo()}
+                className="shrink-0 rounded-xl bg-[#ea580c] px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#c2410c] disabled:opacity-50"
               >
-                Use Demo
+                {busy ? 'Signing in…' : 'Use Demo'}
               </button>
             </div>
           </div>

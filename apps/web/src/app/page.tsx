@@ -100,9 +100,13 @@ export default function HomePage() {
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
 
-  // Bonus: QR scanner modal
+  // Bonus: QR scanner modal & direct checkout preview in sidebar
   const [scannerOpen, setScannerOpen] = useState(false);
   const [cartOpenMobile, setCartOpenMobile] = useState(false);
+  const [sidebarPreview, setSidebarPreview] = useState<PreviewData | null>(null);
+  const [sidebarHighValConfirm, setSidebarHighValConfirm] = useState(false);
+  const [sidebarBusy, setSidebarBusy] = useState(false);
+  const [sidebarError, setSidebarError] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -342,6 +346,8 @@ export default function HomePage() {
         body: JSON.stringify({ quantity }),
       });
       setCart(nextCart);
+      setSidebarPreview(null);
+      setSidebarHighValConfirm(false);
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Could not update cart item.');
     }
@@ -352,6 +358,8 @@ export default function HomePage() {
       method: 'DELETE',
     });
     setCart(nextCart);
+    setSidebarPreview(null);
+    setSidebarHighValConfirm(false);
   }
 
   async function handleResetChat() {
@@ -806,14 +814,100 @@ export default function HomePage() {
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={streaming}
-                  onClick={() => void sendMessage('Preview my cart order')}
-                  className="w-full rounded-xl bg-[#ea580c] py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#c2410c] disabled:opacity-50"
-                >
-                  Preview Order in Chat
-                </button>
+                {sidebarError && (
+                  <div className="rounded-xl border border-[#fecaca] bg-[#fef2f2] p-2.5 text-[11px] text-[#dc2626]">
+                    {sidebarError}
+                  </div>
+                )}
+
+                {sidebarPreview ? (
+                  <PreviewCard
+                    preview={sidebarPreview}
+                    needsSecondConfirmation={sidebarHighValConfirm}
+                    disabled={sidebarBusy}
+                    onCancel={() => {
+                      setSidebarPreview(null);
+                      setSidebarHighValConfirm(false);
+                    }}
+                    onConfirm={() => {
+                      void (async () => {
+                        if (sidebarPreview.requiresHighValueConfirmation && !sidebarHighValConfirm) {
+                          setSidebarHighValConfirm(true);
+                          return;
+                        }
+                        setSidebarBusy(true);
+                        setSidebarError(null);
+                        try {
+                          const { order } = await apiFetch<{ order: OrderData }>('/api/orders', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                              confirmationId: sidebarPreview.confirmationId,
+                              highValueConfirmed: sidebarPreview.requiresHighValueConfirmation
+                                ? true
+                                : undefined,
+                            }),
+                          });
+                          setSidebarPreview(null);
+                          setSidebarHighValConfirm(false);
+                          setMessages((prev) => [
+                            ...prev,
+                            {
+                              id: `a-direct-${Date.now()}`,
+                              role: 'assistant',
+                              text: `Order placed from ${order.restaurantName ?? order.restaurantNameSnapshot}! Tracking live below.`,
+                              order,
+                            },
+                          ]);
+                          await refreshSideData();
+                        } catch (err) {
+                          setSidebarError(
+                            err instanceof Error ? err.message : 'Could not place order.',
+                          );
+                        } finally {
+                          setSidebarBusy(false);
+                        }
+                      })();
+                    }}
+                  />
+                ) : (
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      disabled={streaming || sidebarBusy}
+                      onClick={() => {
+                        void (async () => {
+                          setSidebarBusy(true);
+                          setSidebarError(null);
+                          try {
+                            const data = await apiFetch<PreviewData>('/api/orders/preview', {
+                              method: 'POST',
+                              body: JSON.stringify({}),
+                            });
+                            setSidebarPreview(data);
+                            setSidebarHighValConfirm(false);
+                          } catch (err) {
+                            setSidebarError(
+                              err instanceof Error ? err.message : 'Preview failed.',
+                            );
+                          } finally {
+                            setSidebarBusy(false);
+                          }
+                        })();
+                      }}
+                      className="w-full rounded-xl bg-[#ea580c] py-2.5 text-xs font-bold text-white shadow-sm hover:bg-[#c2410c] disabled:opacity-50"
+                    >
+                      {sidebarBusy ? 'Checking guardrails…' : 'Preview & Place Order'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={streaming || sidebarBusy}
+                      onClick={() => void sendMessage('Preview my cart order')}
+                      className="w-full rounded-xl border border-[#e7e0d6] bg-white py-2 text-xs font-semibold text-[#524f49] hover:bg-[#f3efe9] disabled:opacity-50"
+                    >
+                      Preview in Genie Chat
+                    </button>
+                  </div>
+                )}
               </>
             )}
 
@@ -851,7 +945,29 @@ export default function HomePage() {
       <QrScannerModal
         open={scannerOpen}
         onClose={() => setScannerOpen(false)}
-        onCartUpdated={(nextCart) => setCart(nextCart)}
+        onCartUpdated={(nextCart) => {
+          setCart(nextCart);
+          setSidebarPreview(null);
+          setSidebarHighValConfirm(false);
+        }}
+        onOrderPlaced={(order) => {
+          setMessages((prev) => {
+            const exists = prev.some((m) => m.order?.id === order.id);
+            if (exists) {
+              return prev.map((m) => (m.order?.id === order.id ? { ...m, order } : m));
+            }
+            return [
+              ...prev,
+              {
+                id: `a-qr-${Date.now()}`,
+                role: 'assistant',
+                text: `Order placed via QR Scanner from ${order.restaurantName ?? order.restaurantNameSnapshot}! Live updates below.`,
+                order,
+              },
+            ];
+          });
+          void refreshSideData();
+        }}
         onAskGenie={(prompt) => void sendMessage(prompt)}
       />
     </div>

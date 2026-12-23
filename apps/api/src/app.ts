@@ -17,6 +17,9 @@ export function createApp(ctx: AppContext): Express {
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
+  if (allowedOrigins.includes('http://localhost:3000') && !allowedOrigins.includes('http://127.0.0.1:3000')) {
+    allowedOrigins.push('http://127.0.0.1:3000');
+  }
 
   app.use(
     cors({

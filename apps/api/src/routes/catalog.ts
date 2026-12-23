@@ -113,11 +113,14 @@ export function createCatalogRouter(ctx: AppContext): Router {
       const restaurants = await searchRestaurants(
         ctx.repo,
         profile,
-        { city, openOnly: false, sortBy: 'rating', limit },
+        { city, openOnly: false, sortBy: 'rating', limit: 120 },
         ctx.clock.now(),
       );
+      // Show currently open restaurants first so /qr always has orderable codes at any hour
+      restaurants.sort((a, b) => Number(b.isOpenNow) - Number(a.isOpenNow) || b.rating - a.rating);
+      const selected = restaurants.slice(0, limit);
       const samples = await Promise.all(
-        restaurants.map(async (r) => {
+        selected.map(async (r) => {
           const dishes = await ctx.repo.listDishesByRestaurant(r.id);
           const signature = dishes.sort((a, b) => b.rating - a.rating)[0] ?? null;
           return {
