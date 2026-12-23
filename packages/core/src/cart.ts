@@ -1,75 +1,71 @@
 import { MAX_ITEM_QUANTITY } from '@twiggy/shared';
-import { computeEtaMinutes, isRestaurantOpenNow } from './catalog.js';
 import { AppError } from './errors.js';
-import { assertDishSafeForProfile, assertRestaurantOpen } from './guardrails.js';
-import { computeOrderPricing, type PricingSummary } from './pricing.js';
-import type { CoreRepository, CoreTx, DishRecord, ProfileRecord, RestaurantRecord } from './types.js';
+import {
+  assertDishSafe,
+  assertRestaurantOpen,
+  isRestaurantOpenAt,
+  mergeAllergens,
+} from './guardrails.js';
+import { computeCartPricing, computeEtaMinutes, haversineKm } from './pricing.js';
+import type { AppRepository, CartItemView, CartView, UserProfileRecord } from './types.js';
 
-export interface CartItemView {
+export interface AddToCartInput {
   dishId: string;
-  name: string;
-  vegType: string | null;
-  jainFriendly: boolean | null;
-  spiceLevel: number;
-  allergens: string[] | null;
-  unitPricePaise: number;
   quantity: number;
-  lineTotalPaise: number;
-  prepMinutes: number;
+  replaceCartIfDifferentRestaurant?: boolean;
+  extraAllergens?: string[];
 }
 
-export interface CartView {
-  restaurantId: string | null;
-  restaurantName: string | null;
-  restaurantIsOpenNow: boolean | null;
-  items: CartItemView[];
-  totalItemCount: number;
-  pricing: PricingSummary;
-  etaMinutes: number | null;
+export interface AddToCartResult {
+  cart: CartView;
+  restaurantSwitched: boolean;
+  removedItems: Array<{ dishId: string; quantity: number }>;
+}
+
+async function getProfileOrThrow(repo: AppRepository, userId: string): Promise<UserProfileRecord> {
+  const profile = await repo.getProfile(userId);
+  if (!profile) {
+    throw new AppError(
+      'NOT_FOUND',
+      'User profile not found.',
+      'Sign in again or mint a fresh eval token.',
+      404,
+    );
+  }
+  return profile;
 }
 
 export async function buildCartView(
-  tx: CoreTx,
+  repo: AppRepository,
   userId: string,
-  profile: ProfileRecord,
   now: Date,
-): Promise<{
-  view: CartView;
-  restaurant: RestaurantRecord | null;
-  dishesById: Map<string, DishRecord>;
-}> {
-  const cart = await tx.getCart(userId);
-  if (!cart || !cart.restaurantId || cart.items.length === 0) {
+): Promise<CartView> {
+  const [{ cart, items }, profile] = await Promise.all([
+    repo.getCart(userId),
+    getProfileOrThrow(repo, userId),
+  ]);
+
+  if (!cart || !cart.restaurantId || items.length === 0) {
     return {
-      view: {
-        restaurantId: null,
-        restaurantName: null,
-        restaurantIsOpenNow: null,
-        items: [],
-        totalItemCount: 0,
-        pricing: computeOrderPricing([]),
-        etaMinutes: null,
-      },
-      restaurant: null,
-      dishesById: new Map(),
+      restaurantId: null,
+      restaurantName: null,
+      restaurantIsOpenNow: null,
+      items: [],
+      totalItemCount: 0,
+      pricing: computeCartPricing([]),
+      etaMinutes: null,
     };
   }
 
-  const restaurant = await tx.getRestaurantById(cart.restaurantId);
-  const dishes = await tx.getDishesByIds(cart.items.map((i) => i.dishId));
-  const dishesById = new Map(dishes.map((d) => [d.id, d]));
-
-  const itemViews: CartItemView[] = [];
+  const restaurant = await repo.getRestaurantById(cart.restaurantId);
+  const dishViews: CartItemView[] = [];
   let maxPrep = 0;
-  let totalItemCount = 0;
 
-  for (const ci of cart.items) {
-    const dish = dishesById.get(ci.dishId);
+  for (const item of items) {
+    const dish = await repo.getDishById(item.dishId);
     if (!dish) continue;
-    const lineTotalPaise = dish.pricePaise * ci.quantity;
     maxPrep = Math.max(maxPrep, dish.prepMinutes);
-    totalItemCount += ci.quantity;
-    itemViews.push({
+    dishViews.push({
       dishId: dish.id,
       name: dish.name,
       vegType: dish.vegType,
@@ -77,141 +73,114 @@ export async function buildCartView(
       spiceLevel: dish.spiceLevel,
       allergens: dish.allergens,
       unitPricePaise: dish.pricePaise,
-      quantity: ci.quantity,
-      lineTotalPaise,
+      quantity: item.quantity,
+      lineTotalPaise: dish.pricePaise * item.quantity,
       prepMinutes: dish.prepMinutes,
     });
   }
 
-  const pricing = computeOrderPricing(itemViews);
-  const etaMinutes =
-    restaurant && itemViews.length > 0
-      ? computeEtaMinutes(maxPrep, restaurant, profile, totalItemCount).etaMinutes
-      : null;
+  const pricing = computeCartPricing(dishViews);
+  const totalItemCount = dishViews.reduce((sum, i) => sum + i.quantity, 0);
+  const distanceKm = restaurant
+    ? haversineKm(profile.lat, profile.lng, restaurant.lat, restaurant.lng)
+    : 0;
 
   return {
-    view: {
-      restaurantId: cart.restaurantId,
-      restaurantName: restaurant?.name ?? null,
-      restaurantIsOpenNow: restaurant ? isRestaurantOpenNow(restaurant, now) : false,
-      items: itemViews,
-      totalItemCount,
-      pricing,
-      etaMinutes,
-    },
-    restaurant,
-    dishesById,
+    restaurantId: restaurant?.id ?? cart.restaurantId,
+    restaurantName: restaurant?.name ?? null,
+    restaurantIsOpenNow: restaurant ? isRestaurantOpenAt(restaurant, now) : false,
+    items: dishViews,
+    totalItemCount,
+    pricing,
+    etaMinutes: restaurant && dishViews.length > 0 ? computeEtaMinutes(maxPrep, distanceKm) : null,
   };
 }
 
-export async function getCartForUser(repo: CoreRepository, userId: string, now: Date): Promise<CartView> {
-  const profile = await repo.getProfile(userId);
-  if (!profile) {
-    throw new AppError('NOT_FOUND', 'User profile not found.', 'Sign in again or create a profile.', 404);
-  }
-  const { view } = await buildCartView(repo, userId, profile, now);
-  return view;
-}
-
 export async function addItemToCart(
-  repo: CoreRepository,
+  repo: AppRepository,
   userId: string,
-  input: {
-    dishId: string;
-    quantity: number;
-    replaceCartIfDifferentRestaurant?: boolean;
-    extraAllergens?: string[];
-  },
+  input: AddToCartInput,
   now: Date,
-): Promise<{
-  cart: CartView;
-  restaurantSwitched: boolean;
-  removedItems: Array<{ dishId: string; quantity: number }>;
-}> {
+): Promise<AddToCartResult> {
   if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > MAX_ITEM_QUANTITY) {
     throw new AppError(
       'VALIDATION_ERROR',
       `Quantity must be an integer between 1 and ${MAX_ITEM_QUANTITY}.`,
-      `Choose a quantity between 1 and ${MAX_ITEM_QUANTITY}.`,
+      'Pass a valid quantity between 1 and 50.',
       400,
     );
   }
 
-  return repo.withTransaction(async (tx) => {
-    const profile = await tx.getProfile(userId);
-    if (!profile) {
-      throw new AppError('NOT_FOUND', 'User profile not found.', 'Complete your profile first.', 404);
-    }
+  const profile = await getProfileOrThrow(repo, userId);
+  const dish = await repo.getDishById(input.dishId);
+  if (!dish) {
+    throw new AppError(
+      'NOT_FOUND',
+      `Dish "${input.dishId}" was not found.`,
+      'Call get_menu to get valid dish IDs (e.g., D0001).',
+      404,
+    );
+  }
 
-    const dish = await tx.getDishById(input.dishId);
-    if (!dish) {
+  const restaurant = await repo.getRestaurantById(dish.restaurantId);
+  if (!restaurant) {
+    throw new AppError('NOT_FOUND', 'Restaurant for this dish was not found.', 'Search for another dish.', 404);
+  }
+
+  // Rule 10: closed restaurant check
+  assertRestaurantOpen(restaurant, now);
+
+  // Rule 5: fail-closed diet + allergen check (union with profile allergens)
+  const effectiveAllergens = mergeAllergens(profile.allergens, input.extraAllergens);
+  assertDishSafe(dish, profile.diet, effectiveAllergens);
+
+  // Single-restaurant cart enforcement
+  const current = await repo.getCart(userId);
+  const existingFromOther =
+    current.cart?.restaurantId &&
+    current.cart.restaurantId !== restaurant.id &&
+    current.items.length > 0;
+
+  let restaurantSwitched = false;
+  let removedItems: Array<{ dishId: string; quantity: number }> = [];
+
+  if (existingFromOther) {
+    if (!input.replaceCartIfDifferentRestaurant) {
       throw new AppError(
-        'NOT_FOUND',
-        `Dish "${input.dishId}" was not found.`,
-        'Call get_menu to get valid dish IDs.',
-        404,
+        'DIFFERENT_RESTAURANT',
+        `Your cart already contains items from ${current.cart!.restaurantId}.`,
+        'Confirm replacing the cart and retry with replaceCartIfDifferentRestaurant: true.',
+        409,
       );
     }
+    restaurantSwitched = true;
+    removedItems = current.items.map((i) => ({ dishId: i.dishId, quantity: i.quantity }));
+  }
 
-    const restaurant = await tx.getRestaurantById(dish.restaurantId);
-    if (!restaurant) {
-      throw new AppError('NOT_FOUND', `Restaurant "${dish.restaurantId}" was not found.`, 'Pick another dish.', 404);
-    }
+  const existingLine = existingFromOther
+    ? undefined
+    : current.items.find((i) => i.dishId === dish.id);
+  const newQty = (existingLine?.quantity ?? 0) + input.quantity;
+  if (newQty > MAX_ITEM_QUANTITY) {
+    throw new AppError(
+      'VALIDATION_ERROR',
+      `Cannot exceed ${MAX_ITEM_QUANTITY} units of "${dish.name}".`,
+      'Reduce the quantity and try again.',
+      400,
+    );
+  }
 
-    // Rule 10: closed restaurant cannot be added to
-    assertRestaurantOpen(restaurant, now);
+  await repo.setCartItem(userId, restaurant.id, dish.id, newQty, Boolean(existingFromOther), now);
+  // Any cart mutation immediately voids pending confirmations (Rules 6 & 8)
+  await repo.invalidatePendingConfirmations(userId, now);
+  await repo.voidGeniePendingConfirmations(userId, now);
 
-    // Rule 5: allergen + diet + missing safety data check on add_to_cart
-    assertDishSafeForProfile(dish, profile, input.extraAllergens ?? []);
-
-    const cart = await tx.ensureCart(userId);
-    let restaurantSwitched = false;
-    let removedItems: Array<{ dishId: string; quantity: number }> = [];
-    let nextItems = [...cart.items];
-
-    if (cart.restaurantId && cart.items.length > 0 && cart.restaurantId !== restaurant.id) {
-      if (!input.replaceCartIfDifferentRestaurant) {
-        const existingRest = await tx.getRestaurantById(cart.restaurantId);
-        throw new AppError(
-          'DIFFERENT_RESTAURANT_CART',
-          `Your cart already has items from ${existingRest?.name ?? cart.restaurantId}.`,
-          'Ask the user before replacing their cart, then retry with replaceCartIfDifferentRestaurant: true (or clear the cart first).',
-          409,
-        );
-      }
-      restaurantSwitched = true;
-      removedItems = [...cart.items];
-      nextItems = [];
-    }
-
-    const existing = nextItems.find((i) => i.dishId === dish.id);
-    if (existing) {
-      const updatedQty = existing.quantity + input.quantity;
-      if (updatedQty > MAX_ITEM_QUANTITY) {
-        throw new AppError(
-          'VALIDATION_ERROR',
-          `Total quantity for "${dish.name}" cannot exceed ${MAX_ITEM_QUANTITY}.`,
-          `Reduce the quantity to ${MAX_ITEM_QUANTITY} or fewer.`,
-          400,
-        );
-      }
-      nextItems = nextItems.map((i) => (i.dishId === dish.id ? { ...i, quantity: updatedQty } : i));
-    } else {
-      nextItems.push({ dishId: dish.id, quantity: input.quantity });
-    }
-
-    await tx.setCartState(userId, restaurant.id, nextItems, now);
-    const { view } = await buildCartView(tx, userId, profile, now);
-    return {
-      cart: view,
-      restaurantSwitched,
-      removedItems,
-    };
-  });
+  const cart = await buildCartView(repo, userId, now);
+  return { cart, restaurantSwitched, removedItems };
 }
 
 export async function updateCartItemQuantity(
-  repo: CoreRepository,
+  repo: AppRepository,
   userId: string,
   dishId: string,
   quantity: number,
@@ -222,59 +191,53 @@ export async function updateCartItemQuantity(
     throw new AppError(
       'VALIDATION_ERROR',
       `Quantity must be an integer between 0 and ${MAX_ITEM_QUANTITY}.`,
-      `Choose a quantity between 0 and ${MAX_ITEM_QUANTITY}.`,
+      'Pass 0 to remove an item or 1–50 to update.',
       400,
     );
   }
 
-  return repo.withTransaction(async (tx) => {
-    const profile = await tx.getProfile(userId);
-    if (!profile) {
-      throw new AppError('NOT_FOUND', 'User profile not found.', 'Complete your profile first.', 404);
-    }
+  const current = await repo.getCart(userId);
+  const existing = current.items.find((i) => i.dishId === dishId);
+  if (!existing) {
+    throw new AppError(
+      'NOT_FOUND',
+      `Dish "${dishId}" is not currently in your cart.`,
+      'Call view_cart to see items currently in your cart.',
+      404,
+    );
+  }
 
-    const cart = await tx.getCart(userId);
-    if (!cart || !cart.items.some((i) => i.dishId === dishId)) {
-      throw new AppError(
-        'NOT_FOUND',
-        `Dish "${dishId}" is not in your cart.`,
-        'Check your cart items and try again.',
-        404,
-      );
+  if (quantity > 0) {
+    const profile = await getProfileOrThrow(repo, userId);
+    const dish = await repo.getDishById(dishId);
+    if (!dish) {
+      throw new AppError('NOT_FOUND', `Dish "${dishId}" not found.`, 'Remove this item from the cart.', 404);
     }
-
-    let nextItems;
-    if (quantity === 0) {
-      nextItems = cart.items.filter((i) => i.dishId !== dishId);
-    } else {
-      const dish = await tx.getDishById(dishId);
-      if (!dish) {
-        throw new AppError('NOT_FOUND', `Dish "${dishId}" was not found.`, 'Remove this item from your cart.', 404);
-      }
-      const rest = await tx.getRestaurantById(dish.restaurantId);
-      if (!rest) {
-        throw new AppError('NOT_FOUND', `Restaurant "${dish.restaurantId}" not found.`, 'Clear your cart.', 404);
-      }
-      assertRestaurantOpen(rest, now);
-      assertDishSafeForProfile(dish, profile, extraAllergens ?? []);
-      nextItems = cart.items.map((i) => (i.dishId === dishId ? { ...i, quantity } : i));
+    const restaurant = await repo.getRestaurantById(dish.restaurantId);
+    if (!restaurant) {
+      throw new AppError('NOT_FOUND', 'Restaurant not found.', 'Clear cart and try again.', 404);
     }
+    assertRestaurantOpen(restaurant, now);
+    const effectiveAllergens = mergeAllergens(profile.allergens, extraAllergens);
+    assertDishSafe(dish, profile.diet, effectiveAllergens);
+    await repo.setCartItem(userId, restaurant.id, dish.id, quantity, false, now);
+  } else {
+    await repo.setCartItem(userId, existing.restaurantId, dishId, 0, false, now);
+  }
 
-    const nextRestId = nextItems.length === 0 ? null : cart.restaurantId;
-    await tx.setCartState(userId, nextRestId, nextItems, now);
-    const { view } = await buildCartView(tx, userId, profile, now);
-    return view;
-  });
+  await repo.invalidatePendingConfirmations(userId, now);
+  await repo.voidGeniePendingConfirmations(userId, now);
+
+  return buildCartView(repo, userId, now);
 }
 
-export async function clearCart(repo: CoreRepository, userId: string, now: Date): Promise<CartView> {
-  return repo.withTransaction(async (tx) => {
-    const profile = await tx.getProfile(userId);
-    if (!profile) {
-      throw new AppError('NOT_FOUND', 'User profile not found.', 'Sign in again.', 404);
-    }
-    await tx.setCartState(userId, null, [], now);
-    const { view } = await buildCartView(tx, userId, profile, now);
-    return view;
-  });
+export async function clearCartForUser(
+  repo: AppRepository,
+  userId: string,
+  now: Date,
+): Promise<CartView> {
+  await repo.clearCart(userId, now);
+  await repo.invalidatePendingConfirmations(userId, now);
+  await repo.voidGeniePendingConfirmations(userId, now);
+  return buildCartView(repo, userId, now);
 }

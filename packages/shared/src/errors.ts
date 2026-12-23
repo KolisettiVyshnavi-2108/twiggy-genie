@@ -1,34 +1,32 @@
-import { z } from 'zod';
-
-export const ErrorCodeSchema = z.enum([
+export const ERROR_CODES = [
   'VALIDATION_ERROR',
   'UNAUTHORIZED',
   'FORBIDDEN',
   'NOT_FOUND',
   'CONFLICT',
   'RATE_LIMITED',
-  'RESTAURANT_CLOSED',
-  'ALLERGEN_CONFLICT',
-  'DIET_MISMATCH',
+  'DIET_VIOLATION',
+  'ALLERGEN_VIOLATION',
   'MISSING_SAFETY_DATA',
-  'DIFFERENT_RESTAURANT_CART',
+  'RESTAURANT_CLOSED',
+  'DIFFERENT_RESTAURANT',
   'EMPTY_CART',
   'BUDGET_EXCEEDED',
+  'CONFIRMATION_REQUIRED',
   'CONFIRMATION_INVALID',
   'CONFIRMATION_EXPIRED',
-  'CONFIRMATION_ALREADY_USED',
-  'CONFIRMATION_MISMATCH',
+  'CONFIRMATION_USED',
+  'CART_CHANGED',
   'HIGH_VALUE_CONFIRMATION_REQUIRED',
-  'CANNOT_CANCEL',
+  'ORDER_NOT_CANCELLABLE',
+  'INVALID_QR_CODE',
   'INTERNAL_ERROR',
-]);
+] as const;
 
-export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
+export type ErrorCode = (typeof ERROR_CODES)[number];
 
-export const StructuredErrorSchema = z.object({
-  code: ErrorCodeSchema,
-  message: z.string(),
-  suggestion: z.string(),
-});
-
-export type StructuredError = z.infer<typeof StructuredErrorSchema>;
+export interface StructuredErrorBody {
+  code: ErrorCode;
+  message: string;
+  suggestion: string;
+}

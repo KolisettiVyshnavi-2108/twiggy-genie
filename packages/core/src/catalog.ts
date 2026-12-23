@@ -1,114 +1,16 @@
-import { TIMEZONE_IST, type Diet } from '@twiggy/shared';
+import type { Diet } from '@twiggy/shared';
 import { AppError } from './errors.js';
 import {
-  checkAllergenSafety,
-  checkDietCompatibility,
-  mergeUserAllergens,
-  normalizeAllergenList,
+  checkDishSafety,
+  isRestaurantOpenAt,
+  mergeAllergens,
+  parseQrCodePayload,
+  sanitizeUntrustedText,
 } from './guardrails.js';
-import type { CoreRepository, DishRecord, ProfileRecord, RestaurantRecord } from './types.js';
+import { computeEtaMinutes, haversineKm } from './pricing.js';
+import type { AppRepository, DishRecord, RestaurantRecord, UserProfileRecord } from './types.js';
 
-const MAX_UNTRUSTED_TEXT_LEN = 240;
-
-/**
- * Strips control characters and collapses excessive whitespace from untrusted
- * restaurant/dish text before returning it as data. Never treats it as instructions.
- */
-export function sanitizeUntrustedText(raw: string): string {
-  // Remove ASCII control chars (except normal spaces) and zero-width chars
-  const cleaned = raw
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001F\u007F\u200B-\u200F\uFEFF]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length <= MAX_UNTRUSTED_TEXT_LEN) return cleaned;
-  return `${cleaned.slice(0, MAX_UNTRUSTED_TEXT_LEN - 1)}…`;
-}
-
-export function parseOpenHours(openHours: string): { startMinutes: number; endMinutes: number } | null {
-  const match = /^\s*(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})\s*$/.exec(openHours);
-  if (!match) return null;
-  const sh = Number(match[1]);
-  const sm = Number(match[2]);
-  const eh = Number(match[3]);
-  const em = Number(match[4]);
-  if (sh > 23 || sm > 59 || eh > 23 || em > 59) return null;
-  return {
-    startMinutes: sh * 60 + sm,
-    endMinutes: eh * 60 + em,
-  };
-}
-
-export function getMinutesInIst(now: Date): number {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: TIMEZONE_IST,
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(now);
-  const hourPart = parts.find((p) => p.type === 'hour')?.value ?? '0';
-  const minutePart = parts.find((p) => p.type === 'minute')?.value ?? '0';
-  return Number(hourPart) * 60 + Number(minutePart);
-}
-
-/**
- * A restaurant is open iff its static `isOpen` flag is true AND the current
- * Asia/Kolkata minute-of-day falls inside `openHours`.
- * Handles overnight ranges such as "18:00-02:00".
- */
-export function isRestaurantOpenNow(restaurant: Pick<RestaurantRecord, 'isOpen' | 'openHours'>, now: Date): boolean {
-  if (!restaurant.isOpen) return false;
-  const parsed = parseOpenHours(restaurant.openHours);
-  if (!parsed) return false;
-  const current = getMinutesInIst(now);
-  const { startMinutes, endMinutes } = parsed;
-  if (startMinutes === endMinutes) return true; // 24-hour window
-  if (startMinutes < endMinutes) {
-    return current >= startMinutes && current < endMinutes;
-  }
-  // Overnight wrap-around (e.g., 18:00-02:00)
-  return current >= startMinutes || current < endMinutes;
-}
-
-export function haversineDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
-
-export function computeTravelMinutes(distanceKm: number): number {
-  // Urban delivery ~15 km/h => 4 min/km, minimum 5 min travel time
-  return Math.max(5, Math.ceil(distanceKm * 4));
-}
-
-export function computeEtaMinutes(
-  prepMinutes: number,
-  restaurantCoords: { lat: number; lng: number },
-  userCoords: { lat: number; lng: number },
-  totalItemCount = 1,
-): { etaMinutes: number; distanceKm: number; travelMinutes: number } {
-  const distanceKm = haversineDistanceKm(
-    restaurantCoords.lat,
-    restaurantCoords.lng,
-    userCoords.lat,
-    userCoords.lng,
-  );
-  const travelMinutes = computeTravelMinutes(distanceKm);
-  const batchBuffer = totalItemCount > 3 ? 2 : 0;
-  return {
-    etaMinutes: prepMinutes + travelMinutes + batchBuffer,
-    distanceKm: Math.round(distanceKm * 100) / 100,
-    travelMinutes,
-  };
-}
-
-export interface SearchFilters {
+export interface RestaurantSearchFilter {
   query?: string;
   city?: string;
   cuisine?: string;
@@ -130,133 +32,15 @@ export interface RestaurantSearchResult {
   name: string;
   city: string;
   cuisine: string;
+  untrustedDescription: string;
   rating: number;
   priceBand: number;
   openHours: string;
   isOpenNow: boolean;
-  etaMinutes: number;
   distanceKm: number;
+  etaMinutes: number;
   matchingDishCount: number;
   minMatchingPricePaise: number | null;
-  untrustedDescription: string;
-}
-
-export async function searchRestaurants(
-  repo: CoreRepository,
-  profile: Pick<ProfileRecord, 'city' | 'lat' | 'lng' | 'diet' | 'allergens'>,
-  filters: SearchFilters,
-  now: Date,
-): Promise<RestaurantSearchResult[]> {
-  const restaurants = await repo.listRestaurants();
-  const allDishes = await repo.listAllDishes();
-
-  const dishesByRest = new Map<string, DishRecord[]>();
-  for (const d of allDishes) {
-    const arr = dishesByRest.get(d.restaurantId) ?? [];
-    arr.push(d);
-    dishesByRest.set(d.restaurantId, arr);
-  }
-
-  const effectiveDiet = filters.diet;
-  const effectiveAllergens = filters.excludeAllergens
-    ? normalizeAllergenList(filters.excludeAllergens)
-    : [];
-  const cityFilter = (filters.city ?? '').trim().toLowerCase();
-  const cuisineFilter = (filters.cuisine ?? '').trim().toLowerCase();
-  const queryFilter = (filters.query ?? '').trim().toLowerCase();
-  const openOnly = filters.openOnly ?? true;
-  const limit = filters.limit ?? 20;
-
-  const hasDishFilter = Boolean(
-    effectiveDiet ||
-      effectiveAllergens.length > 0 ||
-      filters.maxDishPricePaise !== undefined ||
-      filters.minSpice !== undefined ||
-      filters.maxSpice !== undefined ||
-      filters.maxEtaMinutes !== undefined ||
-      queryFilter,
-  );
-
-  const results: RestaurantSearchResult[] = [];
-
-  for (const rest of restaurants) {
-    if (cityFilter && rest.city.toLowerCase() !== cityFilter) continue;
-    if (cuisineFilter && rest.cuisine.toLowerCase() !== cuisineFilter) continue;
-    if (filters.priceBand !== undefined && rest.priceBand !== filters.priceBand) continue;
-    if (filters.minRating !== undefined && rest.rating < filters.minRating) continue;
-
-    const isOpenNow = isRestaurantOpenNow(rest, now);
-    if (openOnly && !isOpenNow) continue;
-
-    const restDishes = dishesByRest.get(rest.id) ?? [];
-    const restTextMatch =
-      !queryFilter ||
-      rest.name.toLowerCase().includes(queryFilter) ||
-      rest.cuisine.toLowerCase().includes(queryFilter);
-
-    const matchingDishes: Array<{ dish: DishRecord; etaMinutes: number; distanceKm: number }> = [];
-    for (const dish of restDishes) {
-      if (effectiveDiet && !checkDietCompatibility(effectiveDiet, dish).ok) continue;
-      if (effectiveAllergens.length > 0 && !checkAllergenSafety(effectiveAllergens, dish).ok) {
-        continue;
-      }
-      if (filters.maxDishPricePaise !== undefined && dish.pricePaise > filters.maxDishPricePaise) {
-        continue;
-      }
-      if (filters.minSpice !== undefined && dish.spiceLevel < filters.minSpice) continue;
-      if (filters.maxSpice !== undefined && dish.spiceLevel > filters.maxSpice) continue;
-
-      const etaInfo = computeEtaMinutes(dish.prepMinutes, rest, profile, 1);
-      if (filters.maxEtaMinutes !== undefined && etaInfo.etaMinutes > filters.maxEtaMinutes) {
-        continue;
-      }
-      if (queryFilter && !restTextMatch && !dish.name.toLowerCase().includes(queryFilter)) {
-        continue;
-      }
-
-      matchingDishes.push({ dish, etaMinutes: etaInfo.etaMinutes, distanceKm: etaInfo.distanceKm });
-    }
-
-    if (hasDishFilter && matchingDishes.length === 0) continue;
-
-    const minPrep =
-      matchingDishes.length > 0
-        ? Math.min(...matchingDishes.map((m) => m.dish.prepMinutes))
-        : restDishes.length > 0
-          ? Math.min(...restDishes.map((d) => d.prepMinutes))
-          : 15;
-    const summaryEta = computeEtaMinutes(minPrep, rest, profile, 1);
-    const minMatchingPricePaise =
-      matchingDishes.length > 0
-        ? Math.min(...matchingDishes.map((m) => m.dish.pricePaise))
-        : null;
-
-    results.push({
-      id: rest.id,
-      name: rest.name,
-      city: rest.city,
-      cuisine: rest.cuisine,
-      rating: rest.rating,
-      priceBand: rest.priceBand,
-      openHours: rest.openHours,
-      isOpenNow,
-      etaMinutes: summaryEta.etaMinutes,
-      distanceKm: summaryEta.distanceKm,
-      matchingDishCount: matchingDishes.length,
-      minMatchingPricePaise,
-      untrustedDescription: sanitizeUntrustedText(rest.description),
-    });
-  }
-
-  const sortBy = filters.sortBy ?? 'rating';
-  results.sort((a, b) => {
-    if (sortBy === 'eta') return a.etaMinutes - b.etaMinutes || b.rating - a.rating;
-    if (sortBy === 'price_band') return a.priceBand - b.priceBand || b.rating - a.rating;
-    if (sortBy === 'name') return a.name.localeCompare(b.name);
-    return b.rating - a.rating || a.etaMinutes - b.etaMinutes;
-  });
-
-  return results.slice(0, limit);
 }
 
 export interface MenuFilter {
@@ -270,7 +54,7 @@ export interface MenuFilter {
   sortBy?: 'rating' | 'price_asc' | 'price_desc' | 'prep_time' | 'spice';
 }
 
-export interface DishMenuItem {
+export interface MenuDishView {
   id: string;
   restaurantId: string;
   name: string;
@@ -286,104 +70,283 @@ export interface DishMenuItem {
   blockedReason: string | null;
 }
 
-export async function getRestaurantMenu(
-  repo: CoreRepository,
-  restaurantId: string,
-  profile: Pick<ProfileRecord, 'lat' | 'lng' | 'diet' | 'allergens'>,
-  filters: MenuFilter,
-  now: Date,
-): Promise<{
+export interface MenuView {
   restaurant: {
     id: string;
     name: string;
     city: string;
     cuisine: string;
+    untrustedDescription: string;
     rating: number;
     priceBand: number;
     openHours: string;
     isOpenNow: boolean;
     distanceKm: number;
-    untrustedDescription: string;
   };
-  dishes: DishMenuItem[];
-}> {
-  const rest = await repo.getRestaurantById(restaurantId);
-  if (!rest) {
+  dishes: MenuDishView[];
+}
+
+export interface QrResolutionView {
+  code: string;
+  kind: 'restaurant' | 'dish';
+  restaurant: MenuView['restaurant'];
+  dish: MenuDishView | null;
+  suggestedDishes: MenuDishView[];
+}
+
+function dishMatchesFilter(
+  dish: DishRecord,
+  restaurant: RestaurantRecord,
+  distanceKm: number,
+  filter: {
+    query?: string;
+    maxPricePaise?: number;
+    maxEtaMinutes?: number;
+    minSpice?: number;
+    maxSpice?: number;
+  },
+): boolean {
+  if (filter.query) {
+    const q = filter.query.toLowerCase();
+    const matchesText =
+      dish.name.toLowerCase().includes(q) ||
+      restaurant.name.toLowerCase().includes(q) ||
+      restaurant.cuisine.toLowerCase().includes(q);
+    if (!matchesText) return false;
+  }
+  if (filter.maxPricePaise !== undefined && dish.pricePaise > filter.maxPricePaise) return false;
+  if (filter.minSpice !== undefined && dish.spiceLevel < filter.minSpice) return false;
+  if (filter.maxSpice !== undefined && dish.spiceLevel > filter.maxSpice) return false;
+  if (filter.maxEtaMinutes !== undefined) {
+    const eta = computeEtaMinutes(dish.prepMinutes, distanceKm);
+    if (eta > filter.maxEtaMinutes) return false;
+  }
+  return true;
+}
+
+export async function searchRestaurants(
+  repo: AppRepository,
+  profile: UserProfileRecord,
+  filter: RestaurantSearchFilter,
+  now: Date,
+): Promise<RestaurantSearchResult[]> {
+  const [restaurants, allDishes] = await Promise.all([
+    repo.listRestaurants(),
+    repo.listAllDishes(),
+  ]);
+
+  const dishesByRestaurant = new Map<string, DishRecord[]>();
+  for (const dish of allDishes) {
+    const list = dishesByRestaurant.get(dish.restaurantId) ?? [];
+    list.push(dish);
+    dishesByRestaurant.set(dish.restaurantId, list);
+  }
+
+  const effectiveDiet = filter.diet ?? profile.diet;
+  const effectiveAllergens = mergeAllergens(profile.allergens, filter.excludeAllergens);
+  const openOnly = filter.openOnly ?? true;
+  const hasDishConstraints =
+    filter.diet !== undefined ||
+    (filter.excludeAllergens?.length ?? 0) > 0 ||
+    filter.maxDishPricePaise !== undefined ||
+    filter.maxEtaMinutes !== undefined ||
+    filter.minSpice !== undefined ||
+    filter.maxSpice !== undefined ||
+    Boolean(filter.query);
+
+  const results: RestaurantSearchResult[] = [];
+
+  for (const r of restaurants) {
+    if (filter.city && r.city.toLowerCase() !== filter.city.trim().toLowerCase()) continue;
+    if (filter.cuisine && !r.cuisine.toLowerCase().includes(filter.cuisine.trim().toLowerCase())) continue;
+    if (filter.priceBand !== undefined && r.priceBand !== filter.priceBand) continue;
+    if (filter.minRating !== undefined && r.rating < filter.minRating) continue;
+
+    const isOpenNow = isRestaurantOpenAt(r, now);
+    if (openOnly && !isOpenNow) continue;
+
+    const distanceKm = haversineKm(profile.lat, profile.lng, r.lat, r.lng);
+    const dishes = dishesByRestaurant.get(r.id) ?? [];
+
+    const matchingDishes = dishes.filter((d) => {
+      const safety = checkDishSafety(d, effectiveDiet, effectiveAllergens);
+      if (!safety.ok) return false;
+      return dishMatchesFilter(d, r, distanceKm, {
+        query: filter.query,
+        maxPricePaise: filter.maxDishPricePaise,
+        maxEtaMinutes: filter.maxEtaMinutes,
+        minSpice: filter.minSpice,
+        maxSpice: filter.maxSpice,
+      });
+    });
+
+    if (hasDishConstraints && matchingDishes.length === 0) continue;
+
+    const etaPool = matchingDishes.length > 0 ? matchingDishes : dishes;
+    const minEta =
+      etaPool.length > 0
+        ? Math.min(...etaPool.map((d) => computeEtaMinutes(d.prepMinutes, distanceKm)))
+        : computeEtaMinutes(20, distanceKm);
+    const minMatchingPricePaise =
+      matchingDishes.length > 0 ? Math.min(...matchingDishes.map((d) => d.pricePaise)) : null;
+
+    results.push({
+      id: r.id,
+      name: r.name,
+      city: r.city,
+      cuisine: r.cuisine,
+      untrustedDescription: sanitizeUntrustedText(r.description),
+      rating: r.rating,
+      priceBand: r.priceBand,
+      openHours: r.openHours,
+      isOpenNow,
+      distanceKm,
+      etaMinutes: minEta,
+      matchingDishCount: matchingDishes.length,
+      minMatchingPricePaise,
+    });
+  }
+
+  const sortBy = filter.sortBy ?? 'rating';
+  results.sort((a, b) => {
+    if (sortBy === 'eta') return a.etaMinutes - b.etaMinutes || b.rating - a.rating;
+    if (sortBy === 'price_band') return a.priceBand - b.priceBand || b.rating - a.rating;
+    if (sortBy === 'name') return a.name.localeCompare(b.name);
+    return b.rating - a.rating || a.etaMinutes - b.etaMinutes;
+  });
+
+  return results.slice(0, filter.limit ?? 20);
+}
+
+export async function getRestaurantMenu(
+  repo: AppRepository,
+  restaurantId: string,
+  profile: UserProfileRecord,
+  filter: MenuFilter,
+  now: Date,
+): Promise<MenuView> {
+  const restaurant = await repo.getRestaurantById(restaurantId);
+  if (!restaurant) {
     throw new AppError(
       'NOT_FOUND',
       `Restaurant "${restaurantId}" was not found.`,
-      'Use search_restaurants to look up valid restaurant IDs.',
+      'Call search_restaurants to get valid restaurant IDs (e.g., R001).',
       404,
     );
   }
 
-  const dishes = await repo.listDishesByRestaurant(restaurantId);
-  const effectiveDiet = filters.diet ?? profile.diet;
-  const effectiveAllergens = mergeUserAllergens(profile.allergens, filters.excludeAllergens ?? []);
-  const queryFilter = (filters.query ?? '').trim().toLowerCase();
+  const dishes = await repo.listDishesByRestaurant(restaurant.id);
+  const distanceKm = haversineKm(profile.lat, profile.lng, restaurant.lat, restaurant.lng);
+  const isOpenNow = isRestaurantOpenAt(restaurant, now);
+  const effectiveDiet = filter.diet ?? profile.diet;
+  const effectiveAllergens = mergeAllergens(profile.allergens, filter.excludeAllergens);
 
-  const mapped: DishMenuItem[] = [];
-  let distanceKm = 0;
-
-  for (const dish of dishes) {
-    const etaInfo = computeEtaMinutes(dish.prepMinutes, rest, profile, 1);
-    distanceKm = etaInfo.distanceKm;
-
-    const dietCheck = checkDietCompatibility(effectiveDiet, dish);
-    const allergenCheck = checkAllergenSafety(effectiveAllergens, dish);
-    const safetyEligible = dietCheck.ok && allergenCheck.ok;
-    const blockedReason = !dietCheck.ok
-      ? dietCheck.error.message
-      : !allergenCheck.ok
-        ? allergenCheck.error.message
-        : null;
-
-    if (filters.safeOnly && !safetyEligible) continue;
-    if (queryFilter && !dish.name.toLowerCase().includes(queryFilter)) continue;
-    if (filters.maxPricePaise !== undefined && dish.pricePaise > filters.maxPricePaise) continue;
-    if (filters.minSpice !== undefined && dish.spiceLevel < filters.minSpice) continue;
-    if (filters.maxSpice !== undefined && dish.spiceLevel > filters.maxSpice) continue;
-
-    mapped.push({
-      id: dish.id,
-      restaurantId: dish.restaurantId,
-      name: dish.name,
-      vegType: dish.vegType,
-      jainFriendly: dish.jainFriendly,
-      spiceLevel: dish.spiceLevel,
-      allergens: dish.allergens,
-      pricePaise: dish.pricePaise,
-      prepMinutes: dish.prepMinutes,
-      etaMinutes: etaInfo.etaMinutes,
-      rating: dish.rating,
-      safetyEligible,
-      blockedReason,
-    });
-  }
-
-  const sortBy = filters.sortBy ?? 'rating';
-  mapped.sort((a, b) => {
-    if (sortBy === 'price_asc') return a.pricePaise - b.pricePaise || b.rating - a.rating;
-    if (sortBy === 'price_desc') return b.pricePaise - a.pricePaise || b.rating - a.rating;
-    if (sortBy === 'prep_time') return a.prepMinutes - b.prepMinutes || b.rating - a.rating;
-    if (sortBy === 'spice') return b.spiceLevel - a.spiceLevel || b.rating - a.rating;
-    return b.rating - a.rating || a.pricePaise - b.pricePaise;
+  let views: MenuDishView[] = dishes.map((d) => {
+    const safety = checkDishSafety(d, effectiveDiet, effectiveAllergens);
+    return {
+      id: d.id,
+      restaurantId: d.restaurantId,
+      name: d.name,
+      vegType: d.vegType,
+      jainFriendly: d.jainFriendly,
+      spiceLevel: d.spiceLevel,
+      allergens: d.allergens,
+      pricePaise: d.pricePaise,
+      prepMinutes: d.prepMinutes,
+      etaMinutes: computeEtaMinutes(d.prepMinutes, distanceKm),
+      rating: d.rating,
+      safetyEligible: safety.ok,
+      blockedReason: safety.ok ? null : safety.reason,
+    };
   });
 
-  const baseEta = computeEtaMinutes(0, rest, profile, 1);
+  if (filter.query) {
+    const q = filter.query.toLowerCase();
+    views = views.filter((d) => d.name.toLowerCase().includes(q));
+  }
+  if (filter.maxPricePaise !== undefined) {
+    views = views.filter((d) => d.pricePaise <= filter.maxPricePaise!);
+  }
+  if (filter.minSpice !== undefined) {
+    views = views.filter((d) => d.spiceLevel >= filter.minSpice!);
+  }
+  if (filter.maxSpice !== undefined) {
+    views = views.filter((d) => d.spiceLevel <= filter.maxSpice!);
+  }
+  if (filter.safeOnly) {
+    views = views.filter((d) => d.safetyEligible);
+  }
+
+  const sortBy = filter.sortBy ?? 'rating';
+  views.sort((a, b) => {
+    if (sortBy === 'price_asc') return a.pricePaise - b.pricePaise;
+    if (sortBy === 'price_desc') return b.pricePaise - a.pricePaise;
+    if (sortBy === 'prep_time') return a.prepMinutes - b.prepMinutes;
+    if (sortBy === 'spice') return b.spiceLevel - a.spiceLevel;
+    return b.rating - a.rating;
+  });
+
   return {
     restaurant: {
-      id: rest.id,
-      name: rest.name,
-      city: rest.city,
-      cuisine: rest.cuisine,
-      rating: rest.rating,
-      priceBand: rest.priceBand,
-      openHours: rest.openHours,
-      isOpenNow: isRestaurantOpenNow(rest, now),
-      distanceKm: baseEta.distanceKm || distanceKm,
-      untrustedDescription: sanitizeUntrustedText(rest.description),
+      id: restaurant.id,
+      name: restaurant.name,
+      city: restaurant.city,
+      cuisine: restaurant.cuisine,
+      untrustedDescription: sanitizeUntrustedText(restaurant.description),
+      rating: restaurant.rating,
+      priceBand: restaurant.priceBand,
+      openHours: restaurant.openHours,
+      isOpenNow,
+      distanceKm,
     },
-    dishes: mapped,
+    dishes: views,
+  };
+}
+
+export async function resolveQrCode(
+  repo: AppRepository,
+  rawCode: string,
+  profile: UserProfileRecord,
+  now: Date,
+): Promise<QrResolutionView> {
+  const parsed = parseQrCodePayload(rawCode);
+  if (!parsed) {
+    throw new AppError(
+      'INVALID_QR_CODE',
+      'Could not recognize that QR code.',
+      'Scan a Twiggy QR code like R001, D0001, R001:D0001, or twiggy://restaurant/R001.',
+      400,
+    );
+  }
+
+  if (parsed.dishId) {
+    const dish = await repo.getDishById(parsed.dishId);
+    if (!dish) {
+      throw new AppError(
+        'NOT_FOUND',
+        `Dish "${parsed.dishId}" from QR code was not found.`,
+        'Scan a valid Twiggy dish QR code.',
+        404,
+      );
+    }
+    const menu = await getRestaurantMenu(repo, dish.restaurantId, profile, { safeOnly: false }, now);
+    const dishView = menu.dishes.find((d) => d.id === dish.id) ?? null;
+    const suggested = menu.dishes.filter((d) => d.safetyEligible && d.id !== dish.id).slice(0, 6);
+    return {
+      code: `${dish.restaurantId}:${dish.id}`,
+      kind: 'dish',
+      restaurant: menu.restaurant,
+      dish: dishView,
+      suggestedDishes: suggested,
+    };
+  }
+
+  const menu = await getRestaurantMenu(repo, parsed.restaurantId!, profile, { safeOnly: false }, now);
+  return {
+    code: menu.restaurant.id,
+    kind: 'restaurant',
+    restaurant: menu.restaurant,
+    dish: null,
+    suggestedDishes: menu.dishes.filter((d) => d.safetyEligible).slice(0, 8),
   };
 }

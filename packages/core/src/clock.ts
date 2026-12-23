@@ -6,9 +6,9 @@ export const systemClock: Clock = {
   now: () => new Date(),
 };
 
-export function createFixedClock(isoOrDate: string | Date): Clock {
-  const fixedMs = typeof isoOrDate === 'string' ? Date.parse(isoOrDate) : isoOrDate.getTime();
+export function fixedClock(isoOrDate: string | Date): Clock {
+  const value = typeof isoOrDate === 'string' ? new Date(isoOrDate) : new Date(isoOrDate.getTime());
   return {
-    now: () => new Date(fixedMs),
+    now: () => new Date(value.getTime()),
   };
 }

@@ -9,13 +9,40 @@ export const CITIES = [
 
 export type City = (typeof CITIES)[number];
 
-export const CITY_DEFAULT_COORDS: Record<City, { lat: number; lng: number; addressLine: string }> = {
-  Bengaluru: { lat: 12.9716, lng: 77.5946, addressLine: 'MG Road, Bengaluru' },
-  Mumbai: { lat: 19.076, lng: 72.8777, addressLine: 'Bandra West, Mumbai' },
-  Delhi: { lat: 28.6139, lng: 77.209, addressLine: 'Connaught Place, New Delhi' },
-  Hyderabad: { lat: 17.385, lng: 78.4867, addressLine: 'Banjara Hills, Hyderabad' },
-  Chennai: { lat: 13.0827, lng: 80.2707, addressLine: 'T. Nagar, Chennai' },
-  Pune: { lat: 18.5204, lng: 73.8567, addressLine: 'Shivajinagar, Pune' },
+export const CITY_DEFAULT_COORDS: Record<
+  City,
+  { addressLine: string; lat: number; lng: number }
+> = {
+  Bengaluru: {
+    addressLine: 'MG Road, Bengaluru 560001',
+    lat: 12.9716,
+    lng: 77.5946,
+  },
+  Mumbai: {
+    addressLine: 'Bandra West, Mumbai 400050',
+    lat: 19.0596,
+    lng: 72.8295,
+  },
+  Delhi: {
+    addressLine: 'Connaught Place, New Delhi 110001',
+    lat: 28.6315,
+    lng: 77.2167,
+  },
+  Hyderabad: {
+    addressLine: 'Jubilee Hills, Hyderabad 500033',
+    lat: 17.4326,
+    lng: 78.4071,
+  },
+  Chennai: {
+    addressLine: 'T. Nagar, Chennai 600017',
+    lat: 13.0418,
+    lng: 80.2341,
+  },
+  Pune: {
+    addressLine: 'Koregaon Park, Pune 411001',
+    lat: 18.5362,
+    lng: 73.894,
+  },
 };
 
 export const DIET_VALUES = ['veg', 'jain', 'eggetarian', 'nonveg'] as const;
@@ -23,60 +50,6 @@ export type Diet = (typeof DIET_VALUES)[number];
 
 export const DISH_VEG_TYPES = ['veg', 'egg', 'nonveg'] as const;
 export type DishVegType = (typeof DISH_VEG_TYPES)[number];
-
-export const KNOWN_ALLERGENS = [
-  'dairy',
-  'egg',
-  'gluten',
-  'peanut',
-  'shellfish',
-  'soy',
-  'tree_nut',
-] as const;
-export type KnownAllergen = (typeof KNOWN_ALLERGENS)[number];
-
-export const ALLERGEN_ALIASES: Record<string, KnownAllergen> = {
-  dairy: 'dairy',
-  milk: 'dairy',
-  lactose: 'dairy',
-  cheese: 'dairy',
-  butter: 'dairy',
-  cream: 'dairy',
-  paneer: 'dairy',
-  egg: 'egg',
-  eggs: 'egg',
-  gluten: 'gluten',
-  wheat: 'gluten',
-  maida: 'gluten',
-  peanut: 'peanut',
-  peanuts: 'peanut',
-  groundnut: 'peanut',
-  groundnuts: 'peanut',
-  shellfish: 'shellfish',
-  prawn: 'shellfish',
-  prawns: 'shellfish',
-  shrimp: 'shellfish',
-  crab: 'shellfish',
-  lobster: 'shellfish',
-  soy: 'soy',
-  soya: 'soy',
-  soybean: 'soy',
-  soybeans: 'soy',
-  tofu: 'soy',
-  tree_nut: 'tree_nut',
-  'tree nut': 'tree_nut',
-  'tree nuts': 'tree_nut',
-  treenut: 'tree_nut',
-  treenuts: 'tree_nut',
-  nut: 'tree_nut',
-  nuts: 'tree_nut',
-  cashew: 'tree_nut',
-  cashews: 'tree_nut',
-  almond: 'tree_nut',
-  almonds: 'tree_nut',
-  walnut: 'tree_nut',
-  pistachio: 'tree_nut',
-};
 
 export const ORDER_STATUSES = [
   'PLACED',
@@ -88,9 +61,33 @@ export const ORDER_STATUSES = [
 ] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
-export const HIGH_VALUE_THRESHOLD_PAISE = 200_000; // ₹2,000.00
-export const CONFIRMATION_TTL_MS = 10 * 60 * 1000; // 10 minutes
-export const DELIVERY_FEE_PAISE = 4_000; // ₹40.00
-export const TAX_RATE_BPS = 500; // 5% GST
+export const CANCELLABLE_ORDER_STATUSES: readonly OrderStatus[] = [
+  'PLACED',
+  'ACCEPTED',
+];
+
+/** Flat delivery fee in integer paise (₹40). */
+export const DELIVERY_FEE_PAISE = 4000;
+
+/** GST rate applied to subtotal (5%). */
+export const GST_RATE = 0.05;
+
+/** Orders strictly above ₹2,000 require a second explicit confirmation. */
+export const HIGH_VALUE_THRESHOLD_PAISE = 200_000;
+
+/** Confirmation IDs expire after 10 minutes. */
+export const CONFIRMATION_TTL_MS = 10 * 60 * 1000;
+
+/** Maximum quantity per dish line item. */
 export const MAX_ITEM_QUANTITY = 50;
-export const TIMEZONE_IST = 'Asia/Kolkata';
+
+/** Base travel overhead + per-km travel minutes for delivery ETA. */
+export const TRAVEL_BASE_MINUTES = 5;
+export const TRAVEL_MINUTES_PER_KM = 3;
+
+export const DEFAULT_LIFECYCLE_TIMINGS = {
+  acceptedAfterMs: 15_000,
+  preparingAfterMs: 45_000,
+  outForDeliveryAfterMs: 120_000,
+  deliveredAfterMs: 240_000,
+} as const;

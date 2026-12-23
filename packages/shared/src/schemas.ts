@@ -17,11 +17,6 @@ export const AllergenListSchema = z
   .max(20)
   .default([]);
 
-export const CoordinatesSchema = z.object({
-  lat: z.number().finite().min(-90).max(90),
-  lng: z.number().finite().min(-180).max(180),
-});
-
 export const SignupInputSchema = z.object({
   email: z.string().trim().toLowerCase().email().max(255),
   password: z.string().min(8).max(128),
@@ -50,7 +45,6 @@ export const UpdateProfileInputSchema = z
     diet: DietSchema.optional(),
     allergens: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
     defaultBudgetPaise: z.number().int().positive().max(100_000_000).nullable().optional(),
-    /** Optional convenience alias in integer/float rupees when sent by clients */
     defaultBudget: z.number().positive().max(1_000_000).nullable().optional(),
   })
   .strict();
@@ -64,9 +58,7 @@ export const EvalTokenInputSchema = z
     lng: z.number().finite().min(-180).max(180).optional(),
     diet: DietSchema.default('nonveg'),
     allergens: AllergenListSchema,
-    /** Budget in rupees (matches data/intents.json format) */
     budget: z.number().positive().max(1_000_000).optional(),
-    /** Budget in integer paise (takes precedence over `budget` if both provided) */
     budgetPaise: z.number().int().positive().max(100_000_000).optional(),
   })
   .default({});
@@ -114,7 +106,6 @@ export const UpdateCartItemInputSchema = z.object({
 export const PreviewOrderInputSchema = z.object({
   budgetLimitPaise: z.number().int().positive().max(100_000_000).optional(),
   extraAllergens: z.array(z.string().trim().min(1).max(64)).max(20).optional(),
-  /** If true, returns preview even when budgetLimitPaise or profile default budget is exceeded, while marking budgetCheck.exceeded=true */
   allowBudgetOverride: z.boolean().default(false),
 });
 
@@ -126,4 +117,9 @@ export const PlaceOrderInputSchema = z.object({
 
 export const CancelOrderInputSchema = z.object({
   reason: z.string().trim().max(300).optional(),
+});
+
+export const GenieChatInputSchema = z.object({
+  conversationId: z.string().trim().min(1).max(120).default('default'),
+  message: z.string().trim().min(1).max(2000),
 });
