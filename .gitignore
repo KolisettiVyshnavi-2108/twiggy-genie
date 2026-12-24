@@ -1,13 +1,35 @@
-node_modules/
-dist/
-.next/
-.pglite/
-apps/api/.pglite/
-eval-results/
-*.log
-*.tsbuildinfo
+# Environment & secrets
 .env
 .env.local
 .env.*.local
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.db
+*.sqlite
+*.sqlite3
+.pgdata/
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+*.tsbuildinfo
+.pnpm-store/
+
+# OS / Editors
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/
+*.log

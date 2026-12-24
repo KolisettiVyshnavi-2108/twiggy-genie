@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-ivory: #faf7f2;
+  --fg-charcoal: #1f1d1a;
+  --accent-coral: #f25c2a;
+  --border-warm: #e6dfd3;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--bg-ivory);
+  color: var(--fg-charcoal);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.shadow-card {
+  box-shadow: 0 1px 2px rgba(31, 29, 26, 0.04), 0 8px 24px -12px rgba(31, 29, 26, 0.08);
+}
+
+.shadow-soft {
+  box-shadow: 0 10px 30px -15px rgba(31, 29, 26, 0.14);
+}
