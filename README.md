@@ -86,6 +86,47 @@ Exposed MCP tools (**exact 8**):
 - Requires explicit `confirm_high_value=true` when order totals exceed ₹2,000.
 - Enforces strict per-user ownership isolation across carts, confirmations, and orders.
 
+## Live Deployments
+
+- **Web App (Vercel)**: https://twiggy-genie-lilac-nine.vercel.app
+- **Backend API (Render)**: https://twiggy-genie-api-tvs5.onrender.com (Swagger: `/docs`, Health: `/health`)
+- **Streamable HTTP MCP**: `https://twiggy-genie-api-tvs5.onrender.com/mcp`
+
+## Test Logins & Eval Token
+
+- **Instant isolated demo login (Web UI)**: Open `/auth` → select a diet (`veg`, `jain`, `eggetarian`, `nonveg`) → click **Try isolated demo profile** (calls `POST /api/eval/token`).
+- **Standard signup/login**: Create any account on `/auth` with email + password (8+ chars).
+- **Automated evaluator token**:
+  ```bash
+  curl -X POST https://twiggy-genie-api-tvs5.onrender.com/api/eval/token \
+    -H "Content-Type: application/json" \
+    -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+  ```
+
+## Feature Status
+
+| Feature | Status |
+| --- | --- |
+| Dataset import (`120` restaurants, `3,000` dishes, `40` intents, exact IDs) | Complete |
+| Auth (`signup`/`login`/`logout`/`me`) & `POST /api/eval/token` | Complete |
+| Search, filters & Haversine ETA calculation | Complete |
+| Menu safety annotations (diet + allergen + closed store) | Complete |
+| Persistent cart with versioning & single-restaurant enforcement | Complete |
+| Backend `confirmation_id` (user + cart version + expiry + replay protection) | Complete |
+| High-value (`> ₹2,000`) explicit confirmation gate | Complete |
+| Order lifecycle simulator (`confirmed` → `preparing` → `out_for_delivery` → `delivered` / `cancelled`) | Complete |
+| Remote Streamable HTTP MCP server at `/mcp` (exact 8 tools, bearer auth) | Complete |
+| Genie AI chat (`gemini-3.5-flash` tool calling, SSE streaming, live tool traces) | Complete |
+| Prompt-injection detection & redaction (`R023`, `R058`, `R118`) | Complete |
+| All 9 Next.js frontend pages (responsive, ivory/charcoal/coral UI) | Complete |
+| 40-intent evaluation framework (`40/40` passing, `0` violations) | Complete |
+
+## AI Usage Log
+
+- **Development assistance**: Used an AI coding assistant (Antigravity) for architecture planning, modular FastAPI/SQLAlchemy/MCP/Next.js scaffolding, dataset schema validation, test authoring, and debugging (`CORS_ORIGINS` parsing, `spice_level` `0..5` dataset mismatch, `gemini-3.5-flash` model migration, Render/Vercel deployment setup).
+- **Generated visual assets**: Used AI image generation for the 4 editorial food photos in `frontend/public/images/`.
+- **Runtime AI model**: Google Gemini (`gemini-3.5-flash` via `google-genai`) powers multi-turn tool calling inside `/api/genie/chat`.
+
 ## Automated Tests & Evaluation
 
 ```powershell
